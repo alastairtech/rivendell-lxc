@@ -296,6 +296,11 @@ Continue?" 15 66 || cancelled
     fi
     finalise_answers
     print_summary
+    if default_db_creds; then
+        echo
+        default_db_warning | sed 's/^/  ! /' | sed "s/^/${Y}/; s/\$/${N}/"
+        echo
+    fi
 }
 
 platform_defaults() {
@@ -536,6 +541,29 @@ finalise_answers() {
     HOST_SND="${AUDIO_HOSTDIR:-/mnt/rivendell/${CT_NAME}-snd}"
 }
 
+# ── Default-credential warning ──────────────────────────────────────────────
+default_db_creds() { [ "$RD_DB_PASS" = hackme ]; }
+default_db_warning() {
+    local exposure=""
+    if [ "$RD_DB_MODE" = new ] && [ "$RD_DB_REMOTE" = yes ]; then
+        exposure="The new database will also accept network logins as '${RD_DB_USER}'@'%', so anyone who can reach this container can read and change it."
+    elif [ "$RD_DB_MODE" = existing ]; then
+        exposure="The database on ${RD_DB_HOST} appears to be using these defaults too."
+    fi
+    printf '%s' "This setup uses Rivendell's default database credentials
+(${RD_DB_USER} / ${RD_DB_PASS}). They are publicly known and are meant for
+TESTING ONLY. Treat this server as insecure.
+
+${exposure}
+
+For production, set your own database password (Database in the review menu, or RD_DB_PASS)."
+}
+confirm_default_db() {
+    whiptail --backtitle "$BACKTITLE" --title "Insecure database credentials" --defaultno \
+        --yes-button "Continue anyway" --no-button "Go back" \
+        --yesno "$(default_db_warning)" 18 76
+}
+
 # ── Review menu ──────────────────────────────────────────────────────────────
 # Runs an editor in a subshell so Cancel (or Esc) anywhere inside it throws the
 # half-made edit away; on success the new values are copied back.
@@ -591,8 +619,13 @@ review_menu() {
             -) choice=install ;;
             install)
                 problem=$(answer_problem)
-                if [ -z "$problem" ]; then return; fi
-                whiptail --backtitle "$BACKTITLE" --title "Can't install yet" --msgbox "$problem" 10 70
+                if [ -n "$problem" ]; then
+                    whiptail --backtitle "$BACKTITLE" --title "Can't install yet" --msgbox "$problem" 10 70
+                elif default_db_creds && ! confirm_default_db; then
+                    choice=db
+                else
+                    return 0
+                fi
                 ;;
             jack)    RD_JACK=$([ "$RD_JACK" = yes ] && echo no || echo yes) ;;
             sshd)    RD_SSH=$([ "$RD_SSH" = yes ] && echo no || echo yes) ;;
