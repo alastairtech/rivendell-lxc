@@ -1,0 +1,808 @@
+#!/usr/bin/env bash
+# Rivendell LXC installer
+#
+# Creates a Debian 13 (Trixie) container and sets up a headless Rivendell
+# server in it. Works on Proxmox VE, Incus, or any Linux host (installs LXC).
+#
+#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/alastairtech/rivendell-lxc/main/install.sh)"
+#
+# Options:
+#   -y, --unattended     don't ask anything; take answers from RD_*/CT_* env vars
+#   --platform NAME      force proxmox | incus | lxc
+#   -h, --help           show help
+#
+# Every question's default can be preseeded with the variable named in it,
+# e.g.  CT_HOSTNAME=rd-server RD_DB_MODE=existing RD_DB_HOST=10.0.0.5 ./install.sh
+
+set -Eeuo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+SCRIPT_VERSION="1.0.0"
+: "${RD_LXC_RAW_BASE:=https://raw.githubusercontent.com/alastairtech/rivendell-lxc/main}"
+: "${RD_REPO_BASE:=https://repo.edgeradio.org.au/rivendell-trixie/}"
+: "${RD_REPO_SUITE:=stable}"
+BACKTITLE="Rivendell LXC Installer v${SCRIPT_VERSION}"
+UNATTENDED=0
+PLATFORM="${PLATFORM:-}"
+CT_CREATED=0
+
+# ── Output helpers ───────────────────────────────────────────────────────────
+if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; C=$'\e[36m'; D=$'\e[2m'; N=$'\e[0m'; else B= G= Y= R= C= D= N=; fi
+step() { printf '\n%s==> %s%s\n' "$C$B" "$*" "$N"; }
+ok()   { printf '%s  ✓ %s%s\n' "$G" "$*" "$N"; }
+info() { printf '%s    %s%s\n' "$D" "$*" "$N"; }
+warn() { printf '%s  ! %s%s\n' "$Y" "$*" "$N"; }
+err()  { printf '%s  ✗ %s%s\n' "$R" "$*" "$N" >&2; }
+die()  { err "$*"; exit 1; }
+
+on_error() {
+    local rc=$?
+    err "Failed (exit $rc) at line ${BASH_LINENO[0]}: ${BASH_COMMAND}"
+    if [ "$CT_CREATED" = 1 ]; then
+        warn "The container was left in place so you can inspect it:"
+        case "$PLATFORM" in
+            proxmox) info "pct enter $CT_ID      # remove with: pct destroy $CT_ID --purge" ;;
+            incus)   info "incus shell $CT_NAME  # remove with: incus delete -f $CT_NAME" ;;
+            lxc)     info "lxc-attach -n $CT_NAME  # remove with: lxc-destroy -f -n $CT_NAME" ;;
+        esac
+    fi
+    exit "$rc"
+}
+trap on_error ERR
+
+usage() {
+    cat <<'EOF_USAGE'
+Rivendell LXC installer — headless Rivendell on a Debian 13 (Trixie) container.
+
+Usage: install.sh [-y|--unattended] [--platform proxmox|incus|lxc]
+
+  -y, --unattended   don't ask anything; answers come from CT_*/RD_*/AUDIO_* variables
+  --platform NAME    skip auto-detection
+  -h, --help         this help
+
+See README.md for every variable.
+EOF_USAGE
+    exit 0
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -y|--unattended) UNATTENDED=1 ;;
+        --platform) PLATFORM="${2:?}"; shift ;;
+        --platform=*) PLATFORM="${1#*=}" ;;
+        -h|--help) usage ;;
+        *) die "Unknown option: $1" ;;
+    esac
+    shift
+done
+
+[ "$(id -u)" -eq 0 ] || die "Run as root (e.g. sudo bash install.sh)."
+
+# ── Prompt helpers (whiptail; skipped in unattended mode) ────────────────────
+# ask VAR "Title" "Question" default
+ask() {
+    local var="$1" title="$2" text="$3" def="${!1:-${4:-}}" val
+    if [ "$UNATTENDED" = 1 ]; then printf -v "$var" '%s' "$def"; return; fi
+    val=$(whiptail --backtitle "$BACKTITLE" --title "$title" --inputbox "$text" 12 72 "$def" 3>&1 1>&2 2>&3) || cancelled
+    printf -v "$var" '%s' "$val"
+}
+# ask_req: like ask but re-prompts until non-empty
+ask_req() {
+    ask "$@"
+    while [ -z "${!1}" ]; do
+        [ "$UNATTENDED" = 1 ] && die "$1 is required in unattended mode."
+        whiptail --backtitle "$BACKTITLE" --title "$2" --msgbox "This can't be empty." 8 40
+        ask "$@"
+    done
+}
+# ask_pass VAR "Title" "Question" [allow_empty]
+ask_pass() {
+    local var="$1" title="$2" text="$3" allow_empty="${4:-no}" a b
+    if [ "$UNATTENDED" = 1 ]; then
+        [ -n "${!var:-}" ] || [ "$allow_empty" = yes ] || die "$var is required in unattended mode."
+        return
+    fi
+    [ -n "${!var:-}" ] && return   # preseeded
+    while true; do
+        a=$(whiptail --backtitle "$BACKTITLE" --title "$title" --passwordbox "$text" 10 72 3>&1 1>&2 2>&3) || cancelled
+        if [ -z "$a" ]; then
+            [ "$allow_empty" = yes ] && break
+            whiptail --backtitle "$BACKTITLE" --title "$title" --msgbox "Password can't be empty." 8 40; continue
+        fi
+        b=$(whiptail --backtitle "$BACKTITLE" --title "$title" --passwordbox "Confirm password:" 10 72 3>&1 1>&2 2>&3) || cancelled
+        [ "$a" = "$b" ] && break
+        whiptail --backtitle "$BACKTITLE" --title "$title" --msgbox "Passwords didn't match." 8 40
+    done
+    printf -v "$var" '%s' "$a"
+}
+# ask_menu VAR "Title" "Question" default tag desc [tag desc...]
+ask_menu() {
+    local var="$1" title="$2" text="$3" def="${!1:-${4:-}}"; shift 4
+    if [ "$UNATTENDED" = 1 ]; then printf -v "$var" '%s' "$def"; return; fi
+    local n=$(( $# / 2 )); [ "$n" -gt 10 ] && n=10
+    local val
+    val=$(whiptail --backtitle "$BACKTITLE" --title "$title" --notags --default-item "$def" \
+        --menu "$text" $(( n + 10 )) 76 "$n" "$@" 3>&1 1>&2 2>&3) || cancelled
+    printf -v "$var" '%s' "$val"
+}
+# ask_yn VAR "Title" "Question" default(yes|no)
+ask_yn() {
+    local var="$1" title="$2" text="$3" def="${!1:-${4:-yes}}"
+    if [ "$UNATTENDED" = 1 ]; then printf -v "$var" '%s' "$def"; return; fi
+    local flag=(); [ "$def" = no ] && flag=(--defaultno)
+    if whiptail --backtitle "$BACKTITLE" --title "$title" "${flag[@]}" --yesno "$text" 12 72; then
+        printf -v "$var" yes
+    else
+        printf -v "$var" no
+    fi
+}
+cancelled() { clear; echo "Cancelled — nothing was changed."; exit 0; }
+is_int() { [[ "$1" =~ ^[0-9]+$ ]]; }
+
+# ── Package manager (generic hosts) ─────────────────────────────────────────
+pm_install() {
+    if command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@" >/dev/null
+    elif command -v dnf >/dev/null; then dnf install -y -q "$@" >/dev/null
+    elif command -v pacman >/dev/null; then pacman -S --needed --noconfirm "$@" >/dev/null
+    elif command -v zypper >/dev/null; then zypper -n -q install "$@" >/dev/null
+    else die "No supported package manager (apt, dnf, pacman, zypper). Install $* manually."; fi
+}
+pkg_name() {   # pkg_name <apt> <dnf> <pacman> <zypper>
+    if command -v apt-get >/dev/null; then echo "$1"
+    elif command -v dnf >/dev/null; then echo "$2"
+    elif command -v pacman >/dev/null; then echo "$3"
+    else echo "$4"; fi
+}
+apt_updated=0
+pm_refresh() {
+    [ "$apt_updated" = 1 ] && return
+    if command -v apt-get >/dev/null; then apt-get update -q >/dev/null
+    elif command -v pacman >/dev/null; then pacman -Sy >/dev/null; fi
+    apt_updated=1
+}
+
+# ── Platform detection ───────────────────────────────────────────────────────
+detect_platform() {
+    if [ -n "$PLATFORM" ]; then :
+    elif command -v pct >/dev/null && command -v pveversion >/dev/null; then PLATFORM=proxmox
+    elif command -v incus >/dev/null && incus info >/dev/null 2>&1; then PLATFORM=incus
+    elif command -v lxc-create >/dev/null; then PLATFORM=lxc
+    else PLATFORM=none; fi
+    case "$PLATFORM" in proxmox|incus|lxc|none) ;; *) die "Unknown platform '$PLATFORM'." ;; esac
+}
+
+ensure_host_tools() {
+    command -v whiptail >/dev/null || { pm_refresh; pm_install "$(pkg_name whiptail newt libnewt newt)"; }
+    command -v curl >/dev/null || { pm_refresh; pm_install curl; }
+}
+
+install_lxc() {
+    step "Installing LXC"
+    pm_refresh
+    if command -v apt-get >/dev/null; then pm_install lxc lxc-templates dnsmasq-base bridge-utils uidmap
+    elif command -v dnf >/dev/null; then pm_install lxc lxc-templates dnsmasq
+    elif command -v pacman >/dev/null; then pm_install lxc dnsmasq
+    else pm_install lxc dnsmasq; fi
+    command -v lxc-create >/dev/null || die "LXC installation failed."
+    systemctl enable lxc.service >/dev/null 2>&1 || true
+    ok "LXC $(lxc-create --version 2>/dev/null) installed"
+}
+
+host_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) echo amd64 ;;
+        aarch64|arm64) echo arm64 ;;
+        armv7l|armhf) echo armhf ;;
+        *) uname -m ;;
+    esac
+}
+
+host_tz() {
+    timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo UTC
+}
+
+list_bridges() {
+    local b
+    for b in /sys/class/net/*/bridge; do [ -d "$b" ] && basename "$(dirname "$b")"; done
+    true
+}
+
+# ── Repo pre-flight: is there a build for this architecture? ────────────────
+repo_versions() {
+    curl -fsSL "${RD_REPO_BASE%/}/dists/${RD_REPO_SUITE}/main/binary-any/Packages" 2>/dev/null \
+      | awk -v A="$1" 'BEGIN{RS="";FS="\n"} {p=v=a=""; for(i=1;i<=NF;i++){
+            if($i~/^Package: /)p=substr($i,10); if($i~/^Version: /)v=substr($i,10);
+            if($i~/^Architecture: /)a=substr($i,15)} if(p=="rivendell" && a==A) print v}' \
+      | sort -rV || true
+}
+
+# ── ID mapping helpers (rivendell uid/gid passed straight through) ──────────
+# Shared audio needs the container's rivendell user to be the *same* uid on
+# the host (and so on the NFS/SMB server) as on your other stations, while the
+# rest of the container stays unprivileged.
+subid_root_range() {   # prints "start count" of root's main range in /etc/sub{u,g}id
+    awk -F: '$1=="root" && $3>=65536 {print $2, $3; exit}' "$1" 2>/dev/null || true
+}
+ensure_subid() {   # ensure_subid <file> <start> <count>
+    local f="$1" s="$2" c="$3"
+    touch "$f"
+    if ! awk -F: -v s="$s" -v c="$c" '$1=="root" && $2<=s && s+c<=$2+$3 {f=1} END{exit !f}' "$f"; then
+        echo "root:$s:$c" >> "$f"
+        SUBID_CHANGED=1
+    fi
+}
+lxc_idmap_lines() {   # lxc_idmap_lines <prefix> <base> <size>
+    local p="$1" base="$2" size="$3" u="$RD_UID" g="$RD_GID"
+    printf '%su 0 %s %s\n'  "$p" "$base" "$u"
+    printf '%su %s %s 1\n'  "$p" "$u" "$u"
+    printf '%su %s %s %s\n' "$p" $((u+1)) $((base+u+1)) $((size-u-1))
+    printf '%sg 0 %s %s\n'  "$p" "$base" "$g"
+    printf '%sg %s %s 1\n'  "$p" "$g" "$g"
+    printf '%sg %s %s %s\n' "$p" $((g+1)) $((base+g+1)) $((size-g-1))
+}
+
+# ── Questions ────────────────────────────────────────────────────────────────
+collect_answers() {
+    local arch; arch=$(host_arch)
+
+    # Rivendell version — checked before anything else so we fail early.
+    mapfile -t VERSIONS < <(repo_versions "$arch")
+    [ "${#VERSIONS[@]}" -gt 0 ] || die "No Rivendell build for ${arch} in ${RD_REPO_BASE} (suite ${RD_REPO_SUITE})."
+
+    if [ "$UNATTENDED" = 0 ]; then
+        whiptail --backtitle "$BACKTITLE" --title "Rivendell LXC Installer" --yesno \
+"This creates a Debian 13 (Trixie) container and installs a headless
+Rivendell server in it.
+
+  Host platform:   ${PLATFORM_LABEL}
+  Architecture:    ${arch}
+  Latest build:    ${VERSIONS[0]}
+
+Continue?" 15 66 || cancelled
+    fi
+
+    ask_menu SETUP_MODE "Setup" "Choose a setup mode:" default \
+        default  "Default settings  (new server, local DB + audio, DHCP)" \
+        advanced "Advanced          (choose everything)"
+
+    # Defaults
+    : "${CT_HOSTNAME:=rivendell}"; : "${CT_CORES:=2}"; : "${CT_RAM:=2048}"; : "${CT_SWAP:=512}"
+    : "${CT_DISK:=16}"; : "${CT_IP:=dhcp}"; : "${CT_GW:=}"; : "${CT_DNS:=}"
+    : "${RD_VERSION:=${VERSIONS[0]}}"; : "${RD_DB_MODE:=new}"; : "${RD_DB_NAME:=Rivendell}"
+    : "${RD_DB_USER:=rduser}"; : "${RD_DB_HOST:=}"; : "${RD_DB_REMOTE:=yes}"; : "${RD_GEN_AUDIO:=yes}"
+    : "${RD_DB_UPGRADE:=no}"; : "${RD_EXEMPLAR:=}"; : "${RD_SYSTEM_PASSWORD:=letmein}"
+    : "${AUDIO_MODE:=local}"; : "${RD_UID:=150}"; : "${RD_GID:=150}"
+    : "${RD_JACK:=yes}"; : "${RD_SSH:=yes}"; : "${RD_HOLD:=yes}"; : "${RD_CONFIG_TOOL:=yes}"
+    : "${RD_TZ:=$(host_tz)}"; : "${CT_ROOT_PASSWORD:=}"; : "${CT_SSH_KEY_FILE:=}"
+    : "${RD_DB_PASS:=}"
+
+    platform_defaults
+
+    if [ "$SETUP_MODE" = advanced ]; then
+        questions_container
+        questions_rivendell
+        questions_audio
+        questions_extras
+    fi
+
+    validate_answers
+    confirm_summary
+}
+
+platform_defaults() {
+    case "$PLATFORM" in
+        proxmox)
+            : "${CT_ID:=$(pvesh get /cluster/nextid)}"
+            : "${CT_STORAGE:=$(pvesm status -content rootdir 2>/dev/null | awk 'NR>1 && $3=="active"{print $1; exit}')}"
+            : "${CT_TEMPLATE_STORAGE:=$(pvesm status -content vztmpl 2>/dev/null | awk 'NR>1 && $3=="active"{print $1; exit}')}"
+            : "${CT_BRIDGE:=vmbr0}"
+            ;;
+        incus)
+            : "${CT_BRIDGE:=$(incus network list -f csv 2>/dev/null | awk -F, '$2=="bridge" && $3=="YES"{print $1; exit}')}"
+            : "${CT_BRIDGE:=incusbr0}"
+            ;;
+        lxc)
+            : "${CT_BRIDGE:=$(list_bridges | grep -v '^lxcbr' | head -1 || true)}"
+            : "${CT_BRIDGE:=lxcbr0}"
+            ;;
+    esac
+    CT_NAME="$CT_HOSTNAME"
+}
+
+questions_container() {
+    if [ "$PLATFORM" = proxmox ]; then
+        ask_req CT_ID "Container" "Container ID:" "$CT_ID"
+        local stores=() s
+        while read -r s; do stores+=("$s" "$s"); done < <(pvesm status -content rootdir | awk 'NR>1 && $3=="active"{print $1}')
+        [ "${#stores[@]}" -gt 2 ] && ask_menu CT_STORAGE "Storage" "Storage for the container's disk:" "$CT_STORAGE" "${stores[@]}"
+        stores=()
+        while read -r s; do stores+=("$s" "$s"); done < <(pvesm status -content vztmpl | awk 'NR>1 && $3=="active"{print $1}')
+        [ "${#stores[@]}" -gt 2 ] && ask_menu CT_TEMPLATE_STORAGE "Storage" "Storage for the Debian template:" "$CT_TEMPLATE_STORAGE" "${stores[@]}"
+    fi
+    ask_req CT_HOSTNAME "Container" "Hostname (also the Rivendell station name):" "$CT_HOSTNAME"
+    CT_NAME="$CT_HOSTNAME"
+    ask_req CT_CORES "Resources" "CPU cores:" "$CT_CORES"
+    ask_req CT_RAM "Resources" "Memory (MiB):" "$CT_RAM"
+    [ "$PLATFORM" = proxmox ] && ask_req CT_SWAP "Resources" "Swap (MiB):" "$CT_SWAP"
+    [ "$PLATFORM" != lxc ] && ask_req CT_DISK "Resources" "Disk size (GiB) — audio on a share doesn't count:" "$CT_DISK"
+
+    local br=() b
+    case "$PLATFORM" in
+        incus) while read -r b; do br+=("$b" "$b"); done < <(incus network list -f csv | awk -F, '$2=="bridge"{print $1}') ;;
+        *)     while read -r b; do br+=("$b" "$b"); done < <(list_bridges) ;;
+    esac
+    [ "$PLATFORM" = lxc ] && ! printf '%s\n' "${br[@]}" | grep -qx lxcbr0 && br+=(lxcbr0 "lxcbr0 (NAT — created by lxc-net)")
+    if [ "${#br[@]}" -gt 0 ]; then
+        ask_menu CT_BRIDGE "Network" "Network bridge:" "$CT_BRIDGE" "${br[@]}"
+    else
+        ask_req CT_BRIDGE "Network" "Network bridge:" "$CT_BRIDGE"
+    fi
+    ask_req CT_IP "Network" "IPv4 address: 'dhcp' or CIDR (e.g. 192.168.1.50/24).\nOther stations need a stable address to reach this server." "$CT_IP"
+    if [ "$CT_IP" != dhcp ]; then
+        ask_req CT_GW "Network" "Gateway:" "${CT_GW:-$(echo "$CT_IP" | sed -E 's#\.[0-9]+/[0-9]+$#.1#')}"
+        ask CT_DNS "Network" "DNS server(s), space separated (blank = gateway):" "${CT_DNS:-$CT_GW}"
+    fi
+    ask_pass CT_ROOT_PASSWORD "Access" "Root password for the container (blank = none; use the console):" yes
+    ask CT_SSH_KEY_FILE "Access" "SSH public key file for root (blank = none):" \
+        "${CT_SSH_KEY_FILE:-$(ls /root/.ssh/id_*.pub 2>/dev/null | head -1 || true)}"
+    ask RD_TZ "Time zone" "Time zone:" "$RD_TZ"
+}
+
+questions_rivendell() {
+    local vs=() v
+    for v in "${VERSIONS[@]}"; do vs+=("$v" "Rivendell $v"); done
+    [ "${#VERSIONS[@]}" -gt 1 ] && ask_menu RD_VERSION "Rivendell" "Version to install:" "$RD_VERSION" "${vs[@]}"
+
+    ask_menu RD_DB_MODE "Rivendell" "Is this a new Rivendell system, or joining an existing one?" "$RD_DB_MODE" \
+        new      "New system — create a database in this container" \
+        existing "Join an existing system — use its database server"
+
+    if [ "$RD_DB_MODE" = new ]; then
+        ask_req RD_DB_NAME "Database" "Database name:" "$RD_DB_NAME"
+        ask_req RD_DB_USER "Database" "Database user:" "$RD_DB_USER"
+        ask_pass RD_DB_PASS "Database" "Password for ${RD_DB_USER} (blank = generate one):" yes
+        ask_yn RD_DB_REMOTE "Database" "Let other stations connect to this database over the network?\n\n(MariaDB listens on all interfaces; '${RD_DB_USER}'@'%' is created.)" "$RD_DB_REMOTE"
+        ask_yn RD_GEN_AUDIO "Database" "Generate test-tone carts in the new library?" "$RD_GEN_AUDIO"
+    else
+        ask_req RD_DB_HOST "Database" "Database server (hostname or IP; port 3306):" "$RD_DB_HOST"
+        ask_req RD_DB_NAME "Database" "Database name:" "$RD_DB_NAME"
+        ask_req RD_DB_USER "Database" "Database user:" "$RD_DB_USER"
+        ask_pass RD_DB_PASS "Database" "Password for ${RD_DB_USER}@${RD_DB_HOST}:"
+        ask RD_EXEMPLAR "Station" "If '${CT_HOSTNAME}' isn't in the database yet it'll be added as a new\nstation. Copy its settings from which existing station?\n\n(blank = the first station alphabetically)" "$RD_EXEMPLAR"
+        ask_yn RD_DB_UPGRADE "Database" "Upgrade the database schema if it's older than Rivendell ${RD_VERSION} needs?\n\nOnly say yes if every station on this database is being moved to ${RD_VERSION}." "$RD_DB_UPGRADE"
+        ask_req RD_SYSTEM_PASSWORD "Station" "Rivendell system password (rd.conf [Identity] Password).\nMust match your other stations:" "$RD_SYSTEM_PASSWORD"
+    fi
+}
+
+questions_audio() {
+    ask_menu AUDIO_MODE "Audio storage" "Where should the audio store (/var/snd) live?" "$AUDIO_MODE" \
+        local   "Inside the container's disk" \
+        hostdir "A directory on this host (bind-mounted)" \
+        nfs     "An NFS share (mounted on this host, passed through)" \
+        smb     "An SMB/CIFS share (mounted on this host, passed through)"
+
+    case "$AUDIO_MODE" in
+        hostdir)
+            ask_req AUDIO_HOSTDIR "Audio storage" "Host directory to use as /var/snd:" "${AUDIO_HOSTDIR:-/srv/rivendell/snd}"
+            ;;
+        nfs)
+            ask_req NFS_SERVER "NFS" "NFS server (hostname or IP):" "${NFS_SERVER:-}"
+            local exports=() e
+            if command -v showmount >/dev/null; then
+                while read -r e; do [ -n "$e" ] && exports+=("$e" "$e"); done \
+                    < <(timeout 10 showmount -e --no-headers "$NFS_SERVER" 2>/dev/null | awk '{print $1}' || true)
+            fi
+            if [ "${#exports[@]}" -gt 0 ]; then
+                ask_menu NFS_EXPORT "NFS" "Exports on ${NFS_SERVER}:" "${NFS_EXPORT:-${exports[0]}}" "${exports[@]}"
+            else
+                ask_req NFS_EXPORT "NFS" "Export path on ${NFS_SERVER}:" "${NFS_EXPORT:-/srv/snd}"
+            fi
+            ask NFS_OPTS "NFS" "Mount options:" "${NFS_OPTS:-defaults}"
+            ;;
+        smb)
+            ask_req SMB_SERVER "SMB" "SMB server (hostname or IP):" "${SMB_SERVER:-}"
+            ask_req SMB_SHARE "SMB" "Share name:" "${SMB_SHARE:-snd}"
+            ask_req SMB_USER "SMB" "Username:" "${SMB_USER:-}"
+            ask_pass SMB_PASS "SMB" "Password for ${SMB_USER}:"
+            ask SMB_DOMAIN "SMB" "Domain/workgroup (blank = none):" "${SMB_DOMAIN:-}"
+            ask SMB_VERS "SMB" "SMB protocol version (blank = negotiate):" "${SMB_VERS:-}"
+            ;;
+    esac
+
+    if [ "$AUDIO_MODE" != local ]; then
+        ask_req RD_UID "Audio storage" "UID of the 'rivendell' user. Must match your other stations\nand the file owner on the share (run 'id rivendell' on another station):" "$RD_UID"
+        ask_req RD_GID "Audio storage" "GID of the 'rivendell' group:" "$RD_GID"
+    fi
+}
+
+questions_extras() {
+    ask_yn RD_JACK "Audio engine" "Run JACK with the dummy driver?\n\nA container has no sound card. With JACK, caed has an audio device so\nrdvairplayd and RDCatch play-out/record can run (e.g. into a streaming\nencoder). Say no for a pure database/import server." "$RD_JACK"
+    ask_yn RD_SSH "Extras" "Install an SSH server in the container?" "$RD_SSH"
+    ask_yn RD_HOLD "Extras" "Hold the Rivendell packages at ${RD_VERSION} (recommended for production)?" "$RD_HOLD"
+    ask_yn RD_CONFIG_TOOL "Extras" "Install the rivendell-config admin tool in the container?" "$RD_CONFIG_TOOL"
+}
+
+validate_answers() {
+    for v in CT_CORES CT_RAM CT_DISK RD_UID RD_GID; do is_int "${!v}" || die "$v must be a number (got '${!v}')."; done
+    [[ "$CT_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || die "Invalid hostname '$CT_HOSTNAME'."
+    if [ "$CT_IP" != dhcp ]; then
+        [[ "$CT_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || die "IP must be 'dhcp' or CIDR like 192.168.1.50/24."
+        [ -n "$CT_GW" ] || die "A static IP needs a gateway (CT_GW)."
+    fi
+    [ "$RD_UID" -lt 65535 ] && [ "$RD_GID" -lt 65535 ] || die "RD_UID/RD_GID must be below 65535."
+    [ "$RD_DB_MODE" = existing ] && [ -z "$RD_DB_HOST" ] && die "RD_DB_HOST is required to join an existing system."
+    case "$PLATFORM" in
+        proxmox)
+            is_int "$CT_ID" || die "CT_ID must be a number."
+            pct status "$CT_ID" >/dev/null 2>&1 && die "Container $CT_ID already exists."
+            [ -n "$CT_STORAGE" ] || die "No Proxmox storage for container disks found."
+            [ -n "$CT_TEMPLATE_STORAGE" ] || die "No Proxmox storage for templates found."
+            ;;
+        incus) incus info "$CT_NAME" >/dev/null 2>&1 && die "Incus instance '$CT_NAME' already exists." ;;
+        lxc)   lxc-info -n "$CT_NAME" >/dev/null 2>&1 && die "LXC container '$CT_NAME' already exists." ;;
+    esac
+    if [ -n "$CT_SSH_KEY_FILE" ]; then
+        [ -r "$CT_SSH_KEY_FILE" ] || die "SSH key file '$CT_SSH_KEY_FILE' not readable."
+    fi
+    case "$AUDIO_MODE" in
+        local) AUDIO_DESC="local, inside the container" ;;
+        hostdir) AUDIO_DESC="host dir ${AUDIO_HOSTDIR}" ;;
+        nfs) AUDIO_DESC="NFS ${NFS_SERVER}:${NFS_EXPORT}" ;;
+        smb) AUDIO_DESC="SMB //${SMB_SERVER}/${SMB_SHARE}" ;;
+        *) die "AUDIO_MODE must be local, hostdir, nfs or smb." ;;
+    esac
+    HOST_SND="${AUDIO_HOSTDIR:-/mnt/rivendell/${CT_NAME}-snd}"
+}
+
+confirm_summary() {
+    local id_line="" db
+    [ "$PLATFORM" = proxmox ] && id_line="ID ${CT_ID}, storage ${CT_STORAGE}, "
+    if [ "$RD_DB_MODE" = new ]; then
+        db="New: ${RD_DB_USER}@localhost/${RD_DB_NAME}$([ "$RD_DB_REMOTE" = yes ] && echo ', network access')"
+    else
+        db="Existing: ${RD_DB_USER}@${RD_DB_HOST}/${RD_DB_NAME}$([ "$RD_DB_UPGRADE" = yes ] && echo ', upgrade schema')"
+    fi
+    SUMMARY="Platform:   ${PLATFORM_LABEL}
+Container:  ${CT_HOSTNAME} (${id_line}${CT_CORES} CPU, ${CT_RAM} MiB$([ "$PLATFORM" != lxc ] && echo ", ${CT_DISK} GiB"))
+Network:    ${CT_BRIDGE}, ${CT_IP}$([ "$CT_IP" != dhcp ] && echo " via ${CT_GW}")
+Rivendell:  ${RD_VERSION}$([ "$RD_HOLD" = yes ] && echo ' (held)')
+Database:   ${db}
+Audio:      ${AUDIO_DESC}$([ "$AUDIO_MODE" != local ] && echo " → /var/snd, rivendell ${RD_UID}:${RD_GID}")
+JACK:       $([ "$RD_JACK" = yes ] && echo 'dummy driver' || echo 'off')
+SSH:        ${RD_SSH}$([ -n "$CT_SSH_KEY_FILE" ] && echo " (key: ${CT_SSH_KEY_FILE})")"
+    if [ "$UNATTENDED" = 1 ]; then
+        printf '%s\n' "$SUMMARY"
+    else
+        whiptail --backtitle "$BACKTITLE" --title "Ready to install" --yes-button "Install" --no-button "Cancel" \
+            --yesno "${SUMMARY}\n\nCreate the container and install?" 20 78 || cancelled
+    fi
+}
+
+# ── Host-side audio storage ──────────────────────────────────────────────────
+fstab_add() {   # fstab_add <mountpoint> <line>
+    local mp="$1" line="$2"
+    if awk -v m="$mp" '$2==m && $1!~/^#/{f=1} END{exit !f}' /etc/fstab; then
+        warn "/etc/fstab already has an entry for $mp — leaving it as is."
+    else
+        printf '# rivendell-lxc: audio store for %s\n%s\n' "$CT_NAME" "$line" >> /etc/fstab
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+}
+
+boot_order_opt() {   # make the share mount before containers autostart
+    local u
+    case "$PLATFORM" in proxmox) u=pve-guests.service ;; incus) u=incus-startup.service ;; lxc) u=lxc.service ;; esac
+    systemctl cat "$u" >/dev/null 2>&1 && echo ",x-systemd.before=$u" || true
+}
+
+setup_host_audio() {
+    [ "$AUDIO_MODE" = local ] && return
+    step "Audio storage on the host ($AUDIO_DESC)"
+    mkdir -p "$HOST_SND"
+    case "$AUDIO_MODE" in
+        hostdir)
+            chown "$RD_UID:$RD_GID" "$HOST_SND"; chmod 2775 "$HOST_SND"
+            ;;
+        nfs)
+            command -v mount.nfs >/dev/null || { pm_refresh; pm_install "$(pkg_name nfs-common nfs-utils nfs-utils nfs-client)"; }
+            fstab_add "$HOST_SND" "${NFS_SERVER}:${NFS_EXPORT} ${HOST_SND} nfs ${NFS_OPTS},_netdev,nofail$(boot_order_opt) 0 0"
+            ;;
+        smb)
+            command -v mount.cifs >/dev/null || { pm_refresh; pm_install cifs-utils; }
+            local cred="/etc/rivendell-lxc/${CT_NAME}-smb.cred"
+            install -d -m 700 /etc/rivendell-lxc
+            ( umask 077; { echo "username=$SMB_USER"; echo "password=$SMB_PASS"; [ -n "$SMB_DOMAIN" ] && echo "domain=$SMB_DOMAIN"; } > "$cred" )
+            local opts="credentials=${cred},uid=${RD_UID},gid=${RD_GID},file_mode=0664,dir_mode=2775,iocharset=utf8"
+            [ -n "$SMB_VERS" ] && opts+=",vers=${SMB_VERS}"
+            fstab_add "$HOST_SND" "//${SMB_SERVER}/${SMB_SHARE} ${HOST_SND} cifs ${opts},_netdev,nofail$(boot_order_opt) 0 0"
+            ;;
+    esac
+    if [ "$AUDIO_MODE" = nfs ] || [ "$AUDIO_MODE" = smb ]; then
+        mountpoint -q "$HOST_SND" || mount "$HOST_SND" || die "Couldn't mount the share at $HOST_SND — check the server, path and credentials (entry is in /etc/fstab)."
+        mountpoint -q "$HOST_SND" || die "$HOST_SND isn't mounted."
+        ok "Mounted at $HOST_SND (in /etc/fstab)"
+    fi
+    local owner; owner=$(stat -c %u "$HOST_SND")
+    if [ "$owner" != "$RD_UID" ] && [ "$owner" != 0 ]; then
+        warn "$HOST_SND is owned by uid $owner, but rivendell will be uid $RD_UID."
+    fi
+    if setpriv --reuid "$RD_UID" --regid "$RD_GID" --clear-groups \
+            sh -c "touch '$HOST_SND/.rd-write-test' && rm -f '$HOST_SND/.rd-write-test'" 2>/dev/null; then
+        ok "uid $RD_UID can write to the audio store"
+    else
+        warn "uid $RD_UID can't write to $HOST_SND yet — fix ownership/export options on the server."
+    fi
+}
+
+# ── Container creation: Proxmox ─────────────────────────────────────────────
+pve_create() {
+    step "Debian 13 template"
+    local tmpl
+    tmpl=$(pveam list "$CT_TEMPLATE_STORAGE" 2>/dev/null | awk '{print $1}' | grep -E 'debian-13-standard_.*\.tar\.(zst|xz|gz)$' | sort -V | tail -1 || true)
+    if [ -z "$tmpl" ]; then
+        pveam update >/dev/null
+        local name
+        name=$(pveam available --section system | awk '{print $2}' | grep '^debian-13-standard_' | sort -V | tail -1)
+        [ -n "$name" ] || die "No debian-13-standard template available from pveam."
+        info "Downloading $name..."
+        pveam download "$CT_TEMPLATE_STORAGE" "$name" >/dev/null
+        tmpl="${CT_TEMPLATE_STORAGE}:vztmpl/${name}"
+    fi
+    ok "$tmpl"
+
+    step "Creating container $CT_ID"
+    local net="name=eth0,bridge=${CT_BRIDGE},ip=${CT_IP}"
+    [ "$CT_IP" != dhcp ] && net+=",gw=${CT_GW}"
+    local args=(--hostname "$CT_HOSTNAME" --cores "$CT_CORES" --memory "$CT_RAM" --swap "$CT_SWAP"
+        --rootfs "${CT_STORAGE}:${CT_DISK}" --net0 "$net" --unprivileged 1 --features nesting=1
+        --onboot 1 --ostype debian --tags rivendell --timezone "${RD_TZ:-host}"
+        --description "Rivendell ${RD_VERSION} headless server (rivendell-lxc)")
+    [ -n "$CT_DNS" ] && args+=(--nameserver "$CT_DNS")
+    [ -n "$CT_SSH_KEY_FILE" ] && args+=(--ssh-public-keys "$CT_SSH_KEY_FILE")
+    pct create "$CT_ID" "$tmpl" "${args[@]}" >/dev/null
+    CT_CREATED=1
+    ok "Container $CT_ID created"
+
+    if [ "$AUDIO_MODE" != local ]; then
+        SUBID_CHANGED=0
+        local base size; read -r base size < <(subid_root_range /etc/subuid) || true
+        : "${base:=100000}" "${size:=65536}"
+        ensure_subid /etc/subuid "$base" "$size"; ensure_subid /etc/subgid "$base" "$size"
+        ensure_subid /etc/subuid "$RD_UID" 1;     ensure_subid /etc/subgid "$RD_GID" 1
+        lxc_idmap_lines "lxc.idmap: " "$base" "$size" >> "/etc/pve/lxc/${CT_ID}.conf"
+        pct set "$CT_ID" -mp0 "${HOST_SND},mp=/var/snd" >/dev/null
+        ok "Audio store bind-mounted; rivendell ${RD_UID}:${RD_GID} mapped 1:1"
+    fi
+
+    pct start "$CT_ID"
+    ok "Started"
+}
+
+# ── Container creation: Incus ────────────────────────────────────────────────
+incus_create() {
+    step "Creating Incus instance $CT_NAME"
+    incus init images:debian/13 "$CT_NAME" \
+        -c limits.cpu="$CT_CORES" -c limits.memory="${CT_RAM}MiB" -c boot.autostart=true \
+        -d "root,size=${CT_DISK}GiB" >/dev/null
+    CT_CREATED=1
+    if incus network show "$CT_BRIDGE" 2>/dev/null | grep -q '^managed: true'; then
+        incus config device add "$CT_NAME" eth0 nic network="$CT_BRIDGE" name=eth0 >/dev/null
+    else
+        incus config device add "$CT_NAME" eth0 nic nictype=bridged parent="$CT_BRIDGE" name=eth0 >/dev/null
+    fi
+    ok "Instance created on $CT_BRIDGE"
+
+    if [ "$AUDIO_MODE" != local ]; then
+        SUBID_CHANGED=0
+        local base size; read -r base size < <(subid_root_range /etc/subuid) || true
+        : "${base:=1000000}" "${size:=1000000000}"
+        ensure_subid /etc/subuid "$base" "$size"; ensure_subid /etc/subgid "$base" "$size"
+        ensure_subid /etc/subuid "$RD_UID" 1;     ensure_subid /etc/subgid "$RD_GID" 1
+        if [ "$SUBID_CHANGED" = 1 ]; then
+            info "Restarting Incus so it picks up /etc/subuid and /etc/subgid (running instances keep running)..."
+            systemctl restart incus.service 2>/dev/null || systemctl restart incus 2>/dev/null \
+                || warn "Couldn't restart Incus — restart it yourself if the instance won't start."
+            sleep 3
+        fi
+        incus config set "$CT_NAME" raw.idmap "uid ${RD_UID} ${RD_UID}
+gid ${RD_GID} ${RD_GID}"
+        incus config device add "$CT_NAME" snd disk source="$HOST_SND" path=/var/snd >/dev/null
+        ok "Audio store attached; rivendell ${RD_UID}:${RD_GID} mapped 1:1"
+    fi
+    incus start "$CT_NAME"
+    ok "Started"
+}
+
+# ── Container creation: plain LXC ────────────────────────────────────────────
+lxc_create() {
+    if [ "$CT_BRIDGE" = lxcbr0 ]; then
+        local f=/etc/default/lxc-net
+        if [ -f "$f" ] && grep -q '^USE_LXC_BRIDGE=' "$f"; then sed -i 's/^USE_LXC_BRIDGE=.*/USE_LXC_BRIDGE="true"/' "$f"
+        else echo 'USE_LXC_BRIDGE="true"' >> "$f"; fi
+        systemctl enable --now lxc-net.service >/dev/null 2>&1 || systemctl restart lxc-net.service >/dev/null 2>&1 || true
+        [ -d /sys/class/net/lxcbr0 ] || die "lxcbr0 didn't come up — check lxc-net.service, or use a host bridge."
+        warn "lxcbr0 is NAT-only: other stations can't reach this container unless you add a host bridge or port forwards."
+    fi
+    [ -d "/sys/class/net/$CT_BRIDGE" ] || die "Bridge '$CT_BRIDGE' doesn't exist."
+
+    step "Creating LXC container $CT_NAME"
+    SUBID_CHANGED=0
+    local base size; read -r base size < <(subid_root_range /etc/subuid) || true
+    : "${base:=100000}" "${size:=65536}"
+    ensure_subid /etc/subuid "$base" "$size"; ensure_subid /etc/subgid "$base" "$size"
+    local conf; conf=$(mktemp)
+    {
+        echo "lxc.net.0.type = veth"
+        echo "lxc.net.0.link = $CT_BRIDGE"
+        echo "lxc.net.0.flags = up"
+        echo "lxc.net.0.name = eth0"
+        printf 'lxc.net.0.hwaddr = 00:16:3e:%02x:%02x:%02x\n' $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256))
+        if [ "$AUDIO_MODE" != local ]; then
+            ensure_subid /etc/subuid "$RD_UID" 1; ensure_subid /etc/subgid "$RD_GID" 1
+            lxc_idmap_lines "lxc.idmap = " "$base" "$size"
+        else
+            echo "lxc.idmap = u 0 $base $size"
+            echo "lxc.idmap = g 0 $base $size"
+        fi
+    } > "$conf"
+    lxc-create -n "$CT_NAME" -f "$conf" -t download -- -d debian -r trixie -a "$(host_arch)" >/dev/null
+    rm -f "$conf"
+    CT_CREATED=1
+    local cfg; cfg="$(lxc-config lxc.lxcpath)/${CT_NAME}/config"
+    {
+        echo ""
+        echo "# rivendell-lxc"
+        echo "lxc.uts.name = $CT_HOSTNAME"
+        echo "lxc.start.auto = 1"
+        echo "lxc.cgroup2.memory.max = ${CT_RAM}M"
+        [ "$AUDIO_MODE" != local ] && echo "lxc.mount.entry = ${HOST_SND} var/snd none bind,create=dir 0 0"
+    } >> "$cfg"
+    ok "Container created ($cfg)"
+    lxc-start -n "$CT_NAME"
+    lxc-wait -n "$CT_NAME" -s RUNNING -t 30
+    ok "Started"
+}
+
+# ── Running things inside the container ─────────────────────────────────────
+ct_exec() {   # ct_exec cmd... (stdin passed through)
+    case "$PLATFORM" in
+        proxmox) lxc-attach -n "$CT_ID" --clear-env --set-var PATH=/usr/sbin:/usr/bin:/sbin:/bin -- "$@" ;;
+        incus)   incus exec "$CT_NAME" -T -- "$@" ;;
+        lxc)     lxc-attach -n "$CT_NAME" --clear-env --set-var PATH=/usr/sbin:/usr/bin:/sbin:/bin -- "$@" ;;
+    esac
+}
+ct_write() {  # ct_write <path-in-container> < content
+    ct_exec sh -c "umask 077; cat > '$1'"
+}
+
+configure_static_ip() {   # Proxmox handles this itself via net0
+    [ "$CT_IP" = dhcp ] || [ "$PLATFORM" = proxmox ] || {
+        step "Static IP $CT_IP"
+        local dns_lines="" d
+        for d in ${CT_DNS:-$CT_GW}; do dns_lines+="DNS=$d"$'\n'; done
+        printf '[Match]\nName=eth0\n\n[Network]\nAddress=%s\nGateway=%s\n%s' "$CT_IP" "$CT_GW" "$dns_lines" \
+            | ct_write /etc/systemd/network/eth0.network
+        ct_exec sh -c 'chmod 644 /etc/systemd/network/eth0.network
+            if [ -f /etc/network/interfaces ] && grep -q "iface eth0" /etc/network/interfaces; then
+                sed -i "/iface eth0/,/^$/d; /auto eth0/d; /allow-hotplug eth0/d" /etc/network/interfaces; fi
+            if [ ! -L /etc/resolv.conf ]; then : > /etc/resolv.conf; for d in '"${CT_DNS:-$CT_GW}"'; do echo "nameserver $d" >> /etc/resolv.conf; done; fi
+            systemctl enable systemd-networkd >/dev/null 2>&1; systemctl restart systemd-networkd'
+        ok "Configured"
+    }
+}
+
+wait_for_network() {
+    step "Waiting for the container's network"
+    local i
+    for i in $(seq 1 60); do
+        if ct_exec getent hosts deb.debian.org >/dev/null 2>&1; then ok "Online"; return; fi
+        sleep 2
+    done
+    die "The container has no working network/DNS after 2 minutes (bridge ${CT_BRIDGE}, ${CT_IP})."
+}
+
+get_setup_script() {
+    local here; here="$(cd "$(dirname "${BASH_SOURCE[0]:-}")" 2>/dev/null && pwd || true)"
+    if [ -n "$here" ] && [ -f "$here/container/rivendell-setup.sh" ]; then
+        cat "$here/container/rivendell-setup.sh"
+    else
+        curl -fsSL "${RD_LXC_RAW_BASE}/container/rivendell-setup.sh"
+    fi
+}
+
+run_setup() {
+    step "Setting up Rivendell inside the container"
+    local env_file; env_file=$(mktemp); chmod 600 "$env_file"
+    local k
+    for k in RD_REPO_BASE RD_REPO_SUITE RD_VERSION RD_DB_MODE RD_DB_NAME RD_DB_USER RD_DB_PASS \
+             RD_DB_REMOTE RD_DB_UPGRADE RD_GEN_AUDIO RD_EXEMPLAR RD_SYSTEM_PASSWORD RD_UID RD_GID \
+             RD_JACK RD_SSH RD_HOLD RD_CONFIG_TOOL RD_TZ; do
+        printf 'export %s=%q\n' "$k" "${!k:-}" >> "$env_file"
+    done
+    printf 'export RD_DB_HOST=%q\n' "$([ "$RD_DB_MODE" = new ] && echo localhost || echo "$RD_DB_HOST")" >> "$env_file"
+    printf 'export RD_AUDIO_DESC=%q\n' "$AUDIO_DESC" >> "$env_file"
+    printf 'export RD_ROOT_PASSWORD=%q\n' "$CT_ROOT_PASSWORD" >> "$env_file"
+    [ -n "$CT_SSH_KEY_FILE" ] && [ "$PLATFORM" != proxmox ] && \
+        printf 'export RD_SSH_PUBKEY=%q\n' "$(head -1 "$CT_SSH_KEY_FILE")" >> "$env_file"
+
+    get_setup_script | ct_write /root/rivendell-setup.sh
+    ct_write /root/rivendell-setup.env < "$env_file"
+    rm -f "$env_file"
+
+    # Run from a file, not stdin, so apt/dpkg can't swallow the script.
+    local rc=0 out; out=$(mktemp)
+    ct_exec bash -c 'set -a; . /root/rivendell-setup.env; set +a; bash /root/rivendell-setup.sh; rc=$?; rm -f /root/rivendell-setup.env; exit $rc' \
+        </dev/null 2>&1 | tee "$out" || rc=$?
+    SETUP_RESULT=$(grep -a '^RIVENDELL_SETUP_OK' "$out" | tail -1 || true)
+    rm -f "$out"
+    [ "$rc" = 0 ] && [ -n "$SETUP_RESULT" ] || die "Setup inside the container failed (log: /var/log/rivendell-lxc-setup.log in the container)."
+}
+
+final_summary() {
+    local ip enter
+    ip=$(sed -n 's/.*ip=\([^ ]*\).*/\1/p' <<< "$SETUP_RESULT")
+    case "$PLATFORM" in
+        proxmox) enter="pct enter $CT_ID" ;;
+        incus)   enter="incus shell $CT_NAME" ;;
+        lxc)     enter="lxc-attach -n $CT_NAME" ;;
+    esac
+    printf '\n%s%s Rivendell server is ready %s\n\n' "$G$B" "✓" "$N"
+    printf '  Station     %s\n' "$CT_HOSTNAME"
+    printf '  Address     %s\n' "$ip"
+    printf '  Shell       %s\n' "$enter"
+    printf '  Web API     http://%s/rd-bin/rdxport.cgi\n' "$ip"
+    if [ "$RD_DB_MODE" = new ]; then
+        printf '  Database    %s@%s/%s  (password in /root/rivendell-credentials.txt if generated)\n' "$RD_DB_USER" "$ip" "$RD_DB_NAME"
+    else
+        printf '  Database    %s@%s/%s\n' "$RD_DB_USER" "$RD_DB_HOST" "$RD_DB_NAME"
+    fi
+    printf '  Audio       %s\n' "$AUDIO_DESC"
+    [ "$RD_CONFIG_TOOL" = yes ] && printf '  Admin TUI   %s -- rivendell-config\n' "$enter"
+    echo
+    [ "$AUDIO_MODE" = nfs ] || [ "$AUDIO_MODE" = smb ] && \
+        info "The share is mounted on this host at $HOST_SND (see /etc/fstab) and passed into the container."
+    [ "$PLATFORM" = proxmox ] && [ "$AUDIO_MODE" != local ] && \
+        info "Proxmox backups (vzdump) skip bind mounts, so /var/snd isn't in the container backup."
+    [ "$RD_DB_MODE" = new ] && info "Add workstations in RDAdmin on any station pointed at this database."
+    true
+}
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+main() {
+    detect_platform
+    if [ "$PLATFORM" = none ]; then
+        ensure_host_tools
+        if [ "$UNATTENDED" = 0 ]; then
+            whiptail --backtitle "$BACKTITLE" --title "No container runtime" --yesno \
+"Neither Proxmox, Incus nor LXC was found on this host.
+
+Install LXC (from your distribution's packages) and continue?" 11 66 || cancelled
+        fi
+        install_lxc
+        PLATFORM=lxc
+    fi
+    ensure_host_tools
+    case "$PLATFORM" in
+        proxmox) PLATFORM_LABEL="Proxmox VE $(pveversion | sed -n 's#^pve-manager/\([^/ ]*\).*#\1#p')" ;;
+        incus)   PLATFORM_LABEL="Incus $(incus version 2>/dev/null | awk -F': *' '/Server version/{print $2}')" ;;
+        lxc)     PLATFORM_LABEL="LXC $(lxc-create --version 2>/dev/null)" ;;
+    esac
+    PLATFORM_LABEL="${PLATFORM_LABEL% }"
+
+    collect_answers
+    [ "$UNATTENDED" = 0 ] && clear
+    printf '%s%s%s\n' "$B" "$BACKTITLE" "$N"
+
+    setup_host_audio
+    case "$PLATFORM" in
+        proxmox) pve_create ;;
+        incus)   incus_create ;;
+        lxc)     lxc_create ;;
+    esac
+    configure_static_ip
+    wait_for_network
+    run_setup
+    final_summary
+}
+
+main "$@"
