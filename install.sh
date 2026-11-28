@@ -458,18 +458,18 @@ confirm_summary() {
     local id_line="" db
     [ "$PLATFORM" = proxmox ] && id_line="ID ${CT_ID}, storage ${CT_STORAGE}, "
     if [ "$RD_DB_MODE" = new ]; then
-        db="New: ${RD_DB_USER}@localhost/${RD_DB_NAME}$([ "$RD_DB_REMOTE" = yes ] && echo ', network access')"
+        db="New: ${RD_DB_USER}@localhost/${RD_DB_NAME}$([ "$RD_DB_REMOTE" = yes ] && echo ', network access' || true)"
     else
-        db="Existing: ${RD_DB_USER}@${RD_DB_HOST}/${RD_DB_NAME}$([ "$RD_DB_UPGRADE" = yes ] && echo ', upgrade schema')"
+        db="Existing: ${RD_DB_USER}@${RD_DB_HOST}/${RD_DB_NAME}$([ "$RD_DB_UPGRADE" = yes ] && echo ', upgrade schema' || true)"
     fi
     SUMMARY="Platform:   ${PLATFORM_LABEL}
-Container:  ${CT_HOSTNAME} (${id_line}${CT_CORES} CPU, ${CT_RAM} MiB$([ "$PLATFORM" != lxc ] && echo ", ${CT_DISK} GiB"))
-Network:    ${CT_BRIDGE}, ${CT_IP}$([ "$CT_IP" != dhcp ] && echo " via ${CT_GW}")
-Rivendell:  ${RD_VERSION}$([ "$RD_HOLD" = yes ] && echo ' (held)')
+Container:  ${CT_HOSTNAME} (${id_line}${CT_CORES} CPU, ${CT_RAM} MiB$([ "$PLATFORM" != lxc ] && echo ", ${CT_DISK} GiB" || true))
+Network:    ${CT_BRIDGE}, ${CT_IP}$([ "$CT_IP" != dhcp ] && echo " via ${CT_GW}" || true)
+Rivendell:  ${RD_VERSION}$([ "$RD_HOLD" = yes ] && echo ' (held)' || true)
 Database:   ${db}
-Audio:      ${AUDIO_DESC}$([ "$AUDIO_MODE" != local ] && echo " → /var/snd, rivendell ${RD_UID}:${RD_GID}")
+Audio:      ${AUDIO_DESC}$([ "$AUDIO_MODE" != local ] && echo " → /var/snd, rivendell ${RD_UID}:${RD_GID}" || true)
 JACK:       $([ "$RD_JACK" = yes ] && echo 'dummy driver' || echo 'off')
-SSH:        ${RD_SSH}$([ -n "$CT_SSH_KEY_FILE" ] && echo " (key: ${CT_SSH_KEY_FILE})")"
+SSH:        ${RD_SSH}$([ -n "$CT_SSH_KEY_FILE" ] && echo " (key: ${CT_SSH_KEY_FILE})" || true)"
     if [ "$UNATTENDED" = 1 ]; then
         printf '%s\n' "$SUMMARY"
     else
@@ -542,7 +542,7 @@ pve_create() {
     if [ -z "$tmpl" ]; then
         pveam update >/dev/null
         local name
-        name=$(pveam available --section system | awk '{print $2}' | grep '^debian-13-standard_' | sort -V | tail -1)
+        name=$(pveam available --section system | awk '{print $2}' | grep '^debian-13-standard_' | sort -V | tail -1 || true)
         [ -n "$name" ] || die "No debian-13-standard template available from pveam."
         info "Downloading $name..."
         pveam download "$CT_TEMPLATE_STORAGE" "$name" >/dev/null
@@ -655,7 +655,7 @@ lxc_create() {
         echo "lxc.uts.name = $CT_HOSTNAME"
         echo "lxc.start.auto = 1"
         echo "lxc.cgroup2.memory.max = ${CT_RAM}M"
-        [ "$AUDIO_MODE" != local ] && echo "lxc.mount.entry = ${HOST_SND} var/snd none bind,create=dir 0 0"
+        if [ "$AUDIO_MODE" != local ]; then echo "lxc.mount.entry = ${HOST_SND} var/snd none bind,create=dir 0 0"; fi
     } >> "$cfg"
     ok "Container created ($cfg)"
     lxc-start -n "$CT_NAME"

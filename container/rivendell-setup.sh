@@ -183,7 +183,7 @@ else
               GRANT ALL PRIVILEGES ON \`${RD_DB_NAME}\`.* TO '${u}'@'%';
               FLUSH PRIVILEGES;"
     write_mycnf localhost "$RD_DB_USER" "$RD_DB_PASS"
-    ok "Database '${RD_DB_NAME}' and user '${RD_DB_USER}' ready$([ "$RD_DB_REMOTE" = yes ] && echo ' (listening on all interfaces)')"
+    ok "Database '${RD_DB_NAME}' and user '${RD_DB_USER}' ready$([ "$RD_DB_REMOTE" = yes ] && echo ' (listening on all interfaces)' || true)"
 fi
 
 # ── 3. Repositories ──────────────────────────────────────────────────────────
