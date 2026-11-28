@@ -76,7 +76,7 @@ setting with its current value:
   admin TUI at `/usr/local/bin/rivendell-config`.
 - The Rivendell packages are held with `apt-mark hold` (optional).
 
-Results are written to `/root/rivendell-credentials.txt` (mode 600), and the full log
+A summary is written to `/root/rivendell-credentials.txt` (mode 600), and the full log
 is at `/var/log/rivendell-lxc-setup.log`.
 
 ### Package safety
@@ -154,7 +154,7 @@ SETUP_MODE=advanced ./install.sh -y
 | `CT_SSH_KEY_FILE` | none | Public key for root |
 | `RD_VERSION` | latest for your architecture | e.g. `4.5.0-1` |
 | `RD_DB_MODE` | `new` | `new` or `existing` |
-| `RD_DB_HOST` / `RD_DB_NAME` / `RD_DB_USER` / `RD_DB_PASS` | – / `Rivendell` / `rduser` / generated | `RD_DB_PASS` is required for `existing` |
+| `RD_DB_HOST` / `RD_DB_NAME` / `RD_DB_USER` / `RD_DB_PASS` | – / `Rivendell` / `rduser` / `hackme` | Defaults are Rivendell's stock `rd.conf` values |
 | `RD_DB_REMOTE` | `yes` | New DB: listen on all interfaces |
 | `RD_GEN_AUDIO` | `yes` | New DB: generate test-tone carts |
 | `RD_DB_UPGRADE` | `no` | Existing DB: run `rddbmgr --modify` |

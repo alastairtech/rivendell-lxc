@@ -105,7 +105,7 @@ ask_pass() {
     fi
     if [ -n "${!var:-}" ] && [ "$force" != force ]; then return; fi
     if [ -n "${!var:-}" ]; then
-        text="${text}\n\n(A password is already set. Leave blank and press Enter to $([ "$allow_empty" = yes ] && echo 'clear it' || echo 'keep it').)"
+        text="${text}\n\n(A password is already set. Leave blank to $([ "$allow_empty" = yes ] && echo 'use the default above' || echo 'keep it').)"
     fi
     while true; do
         a=$(whiptail --backtitle "$BACKTITLE" --title "$title" --passwordbox "$text" 13 72 3>&1 1>&2 2>&3) || cancelled
@@ -283,7 +283,7 @@ Continue?" 15 66 || cancelled
     : "${AUDIO_MODE:=local}"; : "${RD_UID:=150}"; : "${RD_GID:=150}"
     : "${RD_JACK:=yes}"; : "${RD_SSH:=yes}"; : "${RD_HOLD:=yes}"; : "${RD_CONFIG_TOOL:=yes}"
     : "${RD_TZ:=$(host_tz)}"; : "${CT_ROOT_PASSWORD:=}"; : "${CT_SSH_KEY_FILE:=}"
-    : "${RD_DB_PASS:=}"
+    : "${RD_DB_PASS:=hackme}"   # Rivendell's stock rd.conf credentials: rduser / hackme / Rivendell
 
     platform_defaults
 
@@ -401,14 +401,16 @@ edit_db() {
     if [ "$RD_DB_MODE" = new ]; then
         ask_req RD_DB_NAME "Database" "Database name:"
         ask_req RD_DB_USER "Database" "Database user:"
-        ask_pass RD_DB_PASS "Database" "Password for ${RD_DB_USER} (blank = generate one):" yes force
+        ask_pass RD_DB_PASS "Database" "Password for ${RD_DB_USER} (blank = Rivendell's default, 'hackme'):" yes force
+        [ -n "$RD_DB_PASS" ] || RD_DB_PASS=hackme
         ask_yn RD_DB_REMOTE "Database" "Let other stations connect to this database over the network?\n\n(MariaDB listens on all interfaces; '${RD_DB_USER}'@'%' is created.)"
         ask_yn RD_GEN_AUDIO "Database" "Generate test-tone carts in the new library?"
     else
         ask_req RD_DB_HOST "Database" "Database server (hostname or IP; port 3306):"
         ask_req RD_DB_NAME "Database" "Database name:"
         ask_req RD_DB_USER "Database" "Database user:"
-        ask_pass RD_DB_PASS "Database" "Password for ${RD_DB_USER}@${RD_DB_HOST}:" no force
+        ask_pass RD_DB_PASS "Database" "Password for ${RD_DB_USER}@${RD_DB_HOST} (blank = Rivendell's default, 'hackme'):" yes force
+        [ -n "$RD_DB_PASS" ] || RD_DB_PASS=hackme
         ask RD_EXEMPLAR "Station" "If '${CT_HOSTNAME}' isn't in the database yet it'll be added as a new\nstation. Copy its settings from which existing station?\n\n(blank = the first station alphabetically)"
         ask_yn RD_DB_UPGRADE "Database" "Upgrade the database schema if it's older than Rivendell ${RD_VERSION} needs?\n\nOnly say yes if every station on this database is being moved to ${RD_VERSION}."
         ask_req RD_SYSTEM_PASSWORD "Station" "Rivendell system password (rd.conf [Identity] Password).\nMust match your other stations:"
@@ -521,7 +523,7 @@ audio_desc() {
 }
 db_desc() {
     if [ "$RD_DB_MODE" = new ]; then
-        echo "New: ${RD_DB_USER}@localhost/${RD_DB_NAME}$([ "$RD_DB_REMOTE" = yes ] && echo ', network access' || true)"
+        echo "New: ${RD_DB_USER}@localhost/${RD_DB_NAME}$([ "$RD_DB_REMOTE" = yes ] && echo ', network access' || true)$([ "$RD_DB_PASS" = hackme ] && echo ', default password' || true)"
     else
         echo "Join: ${RD_DB_USER}@${RD_DB_HOST:-?}/${RD_DB_NAME}$([ "$RD_DB_UPGRADE" = yes ] && echo ', upgrade schema' || true)"
     fi
@@ -886,7 +888,7 @@ final_summary() {
     printf '  Shell       %s\n' "$enter"
     printf '  Web API     http://%s/rd-bin/rdxport.cgi\n' "$ip"
     if [ "$RD_DB_MODE" = new ]; then
-        printf '  Database    %s@%s/%s  (password in /root/rivendell-credentials.txt if generated)\n' "$RD_DB_USER" "$ip" "$RD_DB_NAME"
+        printf '  Database    %s@%s/%s\n' "$RD_DB_USER" "$ip" "$RD_DB_NAME"
     else
         printf '  Database    %s@%s/%s\n' "$RD_DB_USER" "$RD_DB_HOST" "$RD_DB_NAME"
     fi

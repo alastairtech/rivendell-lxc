@@ -23,10 +23,10 @@ umask 022
 : "${RD_DMO_KEYRING_URL:=http://www.deb-multimedia.org/pool/main/d/deb-multimedia-keyring/deb-multimedia-keyring_2024.9.1_all.deb}"
 
 : "${RD_DB_MODE:=new}"                    # new | existing
-: "${RD_DB_HOST:=localhost}"
+: "${RD_DB_HOST:=localhost}"              # defaults match rd.conf-sample
 : "${RD_DB_NAME:=Rivendell}"
 : "${RD_DB_USER:=rduser}"
-: "${RD_DB_PASS:=}"
+: "${RD_DB_PASS:=hackme}"                 # Rivendell's stock rd.conf credentials
 : "${RD_DB_REMOTE:=yes}"                  # new DB: listen on the network for other stations
 : "${RD_DB_UPGRADE:=no}"                  # existing DB: run rddbmgr --modify
 : "${RD_GEN_AUDIO:=yes}"                  # new DB: generate test-tone carts
@@ -94,13 +94,6 @@ rdconf_set() {
 ARCH=$(dpkg --print-architecture)
 STATION=$(hostname -s)
 [ "$RD_REPO_BASE" = "${RD_REPO_BASE%/}" ] && RD_REPO_BASE="$RD_REPO_BASE/"
-if [ "$RD_DB_MODE" = new ] && [ -z "$RD_DB_PASS" ]; then
-    # Read a fixed amount first: `tr </dev/urandom | head` gets SIGPIPE, which
-    # pipefail turns into a failure.
-    RD_DB_PASS=$(head -c 1024 /dev/urandom | tr -dc 'A-Za-z0-9')
-    RD_DB_PASS=${RD_DB_PASS:0:20}
-    GENERATED_DB_PASS=1
-fi
 
 echo "${B}Rivendell headless setup${N} — station '${STATION}', ${ARCH}, $(date -Is)"
 
@@ -159,7 +152,7 @@ else
     ok "Audio store /var/snd (local)"
 fi
 
-# ── 2. Database (part 1) ─────────────────────────────────────────────────────
+# ── 2. Database server ───────────────────────────────────────────────────────
 if [ "$RD_DB_MODE" = existing ]; then
     step "Checking existing database ${RD_DB_USER}@${RD_DB_HOST}/${RD_DB_NAME}"
     write_mycnf "$RD_DB_HOST" "$RD_DB_USER" "$RD_DB_PASS"
@@ -176,17 +169,10 @@ else
     fi
     systemctl enable mariadb >/dev/null 2>&1
     systemctl restart mariadb
-    u=$(sql_esc "$RD_DB_USER"); p=$(sql_esc "$RD_DB_PASS")
-    mysql -e "CREATE DATABASE IF NOT EXISTS \`${RD_DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
-              CREATE USER IF NOT EXISTS '${u}'@'localhost' IDENTIFIED BY '${p}';
-              CREATE USER IF NOT EXISTS '${u}'@'%' IDENTIFIED BY '${p}';
-              ALTER USER '${u}'@'localhost' IDENTIFIED BY '${p}';
-              ALTER USER '${u}'@'%' IDENTIFIED BY '${p}';
-              GRANT ALL PRIVILEGES ON \`${RD_DB_NAME}\`.* TO '${u}'@'localhost';
-              GRANT ALL PRIVILEGES ON \`${RD_DB_NAME}\`.* TO '${u}'@'%';
-              FLUSH PRIVILEGES;"
-    write_mycnf localhost "$RD_DB_USER" "$RD_DB_PASS"
-    ok "Database '${RD_DB_NAME}' and user '${RD_DB_USER}' ready$([ "$RD_DB_REMOTE" = yes ] && echo ' (listening on all interfaces)' || true)"
+    # The database and user are created after the packages are installed (step
+    # 7): the postinst runs `rddbmgr --modify` with rd.conf's stock credentials,
+    # which are the same defaults, and must not touch the new database early.
+    ok "MariaDB running$([ "$RD_DB_REMOTE" = yes ] && echo ' (listening on all interfaces)' || true)"
 fi
 
 # ── 3. Repositories ──────────────────────────────────────────────────────────
@@ -326,6 +312,17 @@ clone_station() {
 }
 
 if [ "$RD_DB_MODE" = new ]; then
+    u=$(sql_esc "$RD_DB_USER"); p=$(sql_esc "$RD_DB_PASS")
+    mysql -e "CREATE DATABASE IF NOT EXISTS \`${RD_DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+              CREATE USER IF NOT EXISTS '${u}'@'localhost' IDENTIFIED BY '${p}';
+              CREATE USER IF NOT EXISTS '${u}'@'%' IDENTIFIED BY '${p}';
+              ALTER USER '${u}'@'localhost' IDENTIFIED BY '${p}';
+              ALTER USER '${u}'@'%' IDENTIFIED BY '${p}';
+              GRANT ALL PRIVILEGES ON \`${RD_DB_NAME}\`.* TO '${u}'@'localhost';
+              GRANT ALL PRIVILEGES ON \`${RD_DB_NAME}\`.* TO '${u}'@'%';
+              FLUSH PRIVILEGES;"
+    write_mycnf localhost "$RD_DB_USER" "$RD_DB_PASS"
+    ok "Database '${RD_DB_NAME}' and user '${RD_DB_USER}' ready"
     tables=$(rdsql "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE();")
     if [ "${tables:-0}" -eq 0 ]; then
         args=(--create --station-name="$STATION")
@@ -391,7 +388,6 @@ fi
     echo "Station:   $STATION ($IP)"
     echo "Version:   $RD_VERSION ($ARCH)"
     echo "Database:  ${RD_DB_USER}@${RD_DB_HOST}/${RD_DB_NAME}"
-    [ "${GENERATED_DB_PASS:-}" = 1 ] && echo "DB pass:   $RD_DB_PASS"
     echo "Audio:     /var/snd ($RD_AUDIO_DESC)"
     echo "Web API:   http://$IP/rd-bin/rdxport.cgi"
 } > "$RD_CRED_FILE"
