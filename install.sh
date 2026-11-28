@@ -78,6 +78,30 @@ done
 
 [ "$(id -u)" -eq 0 ] || die "Run as root (e.g. sudo bash install.sh)."
 
+# ── Terminal size ────────────────────────────────────────────────────────────
+# `tput lines` inside $(...) talks to a pipe and always says 24x80, so ask the
+# terminal itself. TERM_ROWS/TERM_COLS override (handy for testing).
+term_size() {
+    local r="" c=""
+    { read -r r c < <(stty size 2>/dev/null </dev/tty || true); } 2>/dev/null || true
+    is_int "${TERM_ROWS:-}" && r=$TERM_ROWS
+    is_int "${TERM_COLS:-}" && c=$TERM_COLS
+    is_int "$r" && [ "$r" -gt 0 ] || r=${LINES:-24}
+    is_int "$c" && [ "$c" -gt 0 ] || c=${COLUMNS:-80}
+    ROWS=$r COLS=$c
+}
+# fit_items WIDTH tag desc [tag desc...] -> sets FIT[] with descriptions cut to
+# fit a --menu of that width (an over-long row makes whiptail drop the borders).
+fit_items() {
+    local w="$1" max i d; shift
+    max=$(( w - 10 )); FIT=()   # measured: whiptail needs 10 columns of chrome, scrollbar included
+    while [ $# -gt 0 ]; do
+        d="$2"; [ "${#d}" -gt "$max" ] && d="${d:0:max-1}…"
+        FIT+=("$1" "$d"); shift 2
+    done
+}
+clamp_w() { term_size; local w="$1"; [ "$w" -gt $((COLS - 4)) ] && w=$((COLS - 4)); [ "$w" -lt 40 ] && w=40; echo "$w"; }
+
 # ── Prompt helpers (whiptail; skipped in unattended mode) ────────────────────
 # ask VAR "Title" "Question" default
 ask() {
@@ -124,10 +148,17 @@ ask_pass() {
 ask_menu() {
     local var="$1" title="$2" text="$3" def="${!1:-${4:-}}"; shift 4
     if [ "$UNATTENDED" = 1 ]; then printf -v "$var" '%s' "$def"; return; fi
-    local n=$(( $# / 2 )); [ "$n" -gt 10 ] && n=10
+    local n=$(( $# / 2 )) i longest=${#text} w h
+    local d
+    for (( i = 2; i <= $#; i += 2 )); do d="${!i}"; [ "${#d}" -gt "$longest" ] && longest=${#d}; done
+    term_size
+    h=$(( n + 8 )); [ "$h" -gt $(( ROWS - 2 )) ] && h=$(( ROWS - 2 ))
+    [ $(( h - 8 )) -lt "$n" ] && n=$(( h - 8 )); [ "$n" -lt 3 ] && n=3
+    w=$(clamp_w $(( longest + 10 ))); [ "$w" -lt 60 ] && w=$(clamp_w 60)
+    fit_items "$w" "$@"
     local val
     val=$(whiptail --backtitle "$BACKTITLE" --title "$title" --notags --default-item "$def" \
-        --menu "$text" $(( n + 10 )) 76 "$n" "$@" 3>&1 1>&2 2>&3) || cancelled
+        --menu "$text" "$h" "$w" "$n" "${FIT[@]}" 3>&1 1>&2 2>&3) || cancelled
     printf -v "$var" '%s' "$val"
 }
 # ask_yn VAR "Title" "Question" default(yes|no)
@@ -528,9 +559,9 @@ audio_desc() {
 }
 db_desc() {
     if [ "$RD_DB_MODE" = new ]; then
-        echo "New: ${RD_DB_USER}@localhost/${RD_DB_NAME}$([ "$RD_DB_REMOTE" = yes ] && echo ', network access' || true)$([ "$RD_DB_PASS" = hackme ] && echo ', default password' || true)"
+        echo "$([ "$RD_DB_PASS" = hackme ] && echo 'DEFAULT PASSWORD, ' || true)new ${RD_DB_USER}@localhost/${RD_DB_NAME}$([ "$RD_DB_REMOTE" = yes ] && echo ', networked' || true)"
     else
-        echo "Join: ${RD_DB_USER}@${RD_DB_HOST:-?}/${RD_DB_NAME}$([ "$RD_DB_UPGRADE" = yes ] && echo ', upgrade schema' || true)"
+        echo "$([ "$RD_DB_PASS" = hackme ] && echo 'DEFAULT PASSWORD, ' || true)join ${RD_DB_USER}@${RD_DB_HOST:-?}/${RD_DB_NAME}$([ "$RD_DB_UPGRADE" = yes ] && echo ', upgrade schema' || true)"
     fi
 }
 onoff() { [ "$1" = yes ] && echo on || echo off; }
@@ -581,9 +612,9 @@ run_editor() {
 row() { printf '%-15s %s' "$1" "$2"; }
 
 review_menu() {
-    local choice="install" problem lines h list items
+    local choice="install" problem h list items
     while true; do
-        items=(install ">> Install with these settings" - "")
+        items=(install ">> Install with these settings")
         if [ "$PLATFORM" = proxmox ]; then
             items+=(ctid "$(row 'Container ID' "$CT_ID")"
                     storage "$(row 'Disk storage' "$CT_STORAGE")"
@@ -607,16 +638,22 @@ review_menu() {
                 hold "$(row 'Hold packages' "$(onoff "$RD_HOLD")")"
                 cfgtool "$(row 'Admin TUI' "$(onoff "$RD_CONFIG_TOOL")")")
 
-        lines=$(tput lines 2>/dev/null || echo 24); is_int "$lines" || lines=24
-        h=$(( lines - 2 )); [ "$h" -gt 32 ] && h=32
-        list=$(( h - 8 )); [ "$list" -lt 5 ] && list=5
-        choice=$(whiptail --backtitle "$BACKTITLE" --title "Ready to install" --notags \
+        # Fit the menu to its contents: every row visible when the terminal is
+        # tall enough (scrolls otherwise), wide enough for the longest value.
+        local text="Select a setting to change it:"
+        local n=$(( ${#items[@]} / 2 )) longest=${#text} i w
+        for (( i = 1; i < ${#items[@]}; i += 2 )); do [ "${#items[i]}" -gt "$longest" ] && longest=${#items[i]}; done
+        term_size
+        list=$n; h=$(( list + 8 ))
+        if [ "$h" -gt $(( ROWS - 2 )) ]; then h=$(( ROWS - 2 )); list=$(( h - 8 )); fi
+        [ "$list" -lt 4 ] && { list=4; h=12; }
+        w=$(clamp_w $(( longest + 10 ))); [ "$w" -lt 64 ] && w=$(clamp_w 64)
+        fit_items "$w" "${items[@]}"
+        choice=$(whiptail --backtitle "$BACKTITLE — Rivendell ${RD_VERSION} on ${PLATFORM_LABEL}" --title "Ready to install" --notags \
             --ok-button "Select" --cancel-button "Quit" --default-item "$choice" \
-            --menu "Rivendell ${RD_VERSION} on ${PLATFORM_LABEL}. Select a setting to change it:" \
-            "$h" 78 "$list" "${items[@]}" 3>&1 1>&2 2>&3) || cancelled
+            --menu "$text" "$h" "$w" "$list" "${FIT[@]}" 3>&1 1>&2 2>&3) || cancelled
 
         case "$choice" in
-            -) choice=install ;;
             install)
                 problem=$(answer_problem)
                 if [ -n "$problem" ]; then
