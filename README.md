@@ -29,11 +29,38 @@ sudo ./install.sh
 
 You can choose:
 
-- **Default settings**: a new Rivendell system with MariaDB and the audio store
-  inside the container, DHCP, 2 CPU / 2 GiB RAM / 16 GiB disk.
-- **Advanced**: choose the container resources, network (DHCP or static), and
-  whether this is a new system or **joins an existing one** (its database plus
-  an NFS/SMB audio share). Also JACK, SSH and package holds.
+- **Default settings**: start from sensible defaults and go straight to the
+  review screen. The defaults are a new Rivendell system with MariaDB and the
+  audio store inside the container, DHCP, 2 CPU / 2 GiB RAM / 16 GiB disk.
+- **Advanced**: step through every setting first, then review.
+
+### The review screen
+
+Before anything is created you get a **Ready to install** menu. It lists every
+setting with its current value:
+
+```
+ >> Install with these settings
+ Container ID    105
+ Hostname        rivendell
+ CPU cores       2
+ Memory          2048 MiB
+ Disk            16 GiB
+ IPv4            dhcp
+ SSH key         none
+ Database        New: rduser@localhost/Rivendell, network access
+ Audio store     local, inside the container
+ JACK (dummy)    on
+ SSH server      on
+ ...
+```
+
+- **Editing:** select a line to change it. On/off options flip straight away.
+  For settings with several questions (database, audio store), **Cancel**
+  anywhere puts that setting back the way it was.
+- **Installing:** checks everything first. If something's missing or clashes
+  (e.g. the container ID is taken), you get a message and stay on the menu.
+- **Quit** leaves without changing anything.
 
 ## What gets installed in the container
 

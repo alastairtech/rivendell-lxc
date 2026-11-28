@@ -95,18 +95,23 @@ ask_req() {
         ask "$@"
     done
 }
-# ask_pass VAR "Title" "Question" [allow_empty]
+# ask_pass VAR "Title" "Question" [allow_empty] [force]
+# A preseeded password is kept unless "force" is given (editing from the review menu).
 ask_pass() {
-    local var="$1" title="$2" text="$3" allow_empty="${4:-no}" a b
+    local var="$1" title="$2" text="$3" allow_empty="${4:-no}" force="${5:-}" a b
     if [ "$UNATTENDED" = 1 ]; then
         [ -n "${!var:-}" ] || [ "$allow_empty" = yes ] || die "$var is required in unattended mode."
         return
     fi
-    [ -n "${!var:-}" ] && return   # preseeded
+    if [ -n "${!var:-}" ] && [ "$force" != force ]; then return; fi
+    if [ -n "${!var:-}" ]; then
+        text="${text}\n\n(A password is already set. Leave blank and press Enter to $([ "$allow_empty" = yes ] && echo 'clear it' || echo 'keep it').)"
+    fi
     while true; do
-        a=$(whiptail --backtitle "$BACKTITLE" --title "$title" --passwordbox "$text" 10 72 3>&1 1>&2 2>&3) || cancelled
+        a=$(whiptail --backtitle "$BACKTITLE" --title "$title" --passwordbox "$text" 13 72 3>&1 1>&2 2>&3) || cancelled
         if [ -z "$a" ]; then
             [ "$allow_empty" = yes ] && break
+            [ -n "${!var:-}" ] && return   # blank keeps the existing password
             whiptail --backtitle "$BACKTITLE" --title "$title" --msgbox "Password can't be empty." 8 40; continue
         fi
         b=$(whiptail --backtitle "$BACKTITLE" --title "$title" --passwordbox "Confirm password:" 10 72 3>&1 1>&2 2>&3) || cancelled
@@ -136,7 +141,11 @@ ask_yn() {
         printf -v "$var" no
     fi
 }
-cancelled() { clear; echo "Cancelled — nothing was changed."; exit 0; }
+cancelled() {
+    # Inside a review-menu editor this only leaves the editor (see run_editor).
+    if [ "${IN_EDITOR:-0}" = 1 ]; then exit 1; fi
+    clear; echo "Cancelled — nothing was changed."; exit 0
+}
 is_int() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
 # ── Package manager (generic hosts) ─────────────────────────────────────────
@@ -262,8 +271,8 @@ Continue?" 15 66 || cancelled
     fi
 
     ask_menu SETUP_MODE "Setup" "Choose a setup mode:" default \
-        default  "Default settings  (new server, local DB + audio, DHCP)" \
-        advanced "Advanced          (choose everything)"
+        default  "Default settings  (review and change anything before installing)" \
+        advanced "Advanced          (step through every setting first)"
 
     # Defaults
     : "${CT_HOSTNAME:=rivendell}"; : "${CT_CORES:=2}"; : "${CT_RAM:=2048}"; : "${CT_SWAP:=512}"
@@ -278,15 +287,15 @@ Continue?" 15 66 || cancelled
 
     platform_defaults
 
-    if [ "$SETUP_MODE" = advanced ]; then
-        questions_container
-        questions_rivendell
-        questions_audio
-        questions_extras
+    if [ "$UNATTENDED" = 1 ]; then
+        local problem; problem=$(answer_problem)
+        [ -z "$problem" ] || die "$problem"
+    else
+        if [ "$SETUP_MODE" = advanced ]; then questions_all; fi
+        review_menu
     fi
-
-    validate_answers
-    confirm_summary
+    finalise_answers
+    print_summary
 }
 
 platform_defaults() {
@@ -309,78 +318,108 @@ platform_defaults() {
     CT_NAME="$CT_HOSTNAME"
 }
 
-questions_container() {
-    if [ "$PLATFORM" = proxmox ]; then
-        ask_req CT_ID "Container" "Container ID:" "$CT_ID"
-        local stores=() s
-        while read -r s; do stores+=("$s" "$s"); done < <(pvesm status -content rootdir | awk 'NR>1 && $3=="active"{print $1}')
-        [ "${#stores[@]}" -gt 2 ] && ask_menu CT_STORAGE "Storage" "Storage for the container's disk:" "$CT_STORAGE" "${stores[@]}"
-        stores=()
-        while read -r s; do stores+=("$s" "$s"); done < <(pvesm status -content vztmpl | awk 'NR>1 && $3=="active"{print $1}')
-        [ "${#stores[@]}" -gt 2 ] && ask_menu CT_TEMPLATE_STORAGE "Storage" "Storage for the Debian template:" "$CT_TEMPLATE_STORAGE" "${stores[@]}"
-    fi
-    ask_req CT_HOSTNAME "Container" "Hostname (also the Rivendell station name):" "$CT_HOSTNAME"
-    CT_NAME="$CT_HOSTNAME"
-    ask_req CT_CORES "Resources" "CPU cores:" "$CT_CORES"
-    ask_req CT_RAM "Resources" "Memory (MiB):" "$CT_RAM"
-    [ "$PLATFORM" = proxmox ] && ask_req CT_SWAP "Resources" "Swap (MiB):" "$CT_SWAP"
-    [ "$PLATFORM" != lxc ] && ask_req CT_DISK "Resources" "Disk size (GiB) — audio on a share doesn't count:" "$CT_DISK"
+# ── Per-setting editors (used by the advanced walkthrough and the review menu)
+ask_int() {   # ask_int VAR "Title" "Question" [min]
+    local min="${4:-1}"
+    ask_req "$1" "$2" "$3"
+    while ! is_int "${!1}" || [ "${!1}" -lt "$min" ]; do
+        whiptail --backtitle "$BACKTITLE" --title "$2" --msgbox "Enter a whole number (at least $min)." 8 50
+        ask_req "$1" "$2" "$3"
+    done
+}
 
+edit_ctid() {
+    ask_int CT_ID "Container" "Container ID:" 100
+    while pct status "$CT_ID" >/dev/null 2>&1; do
+        whiptail --backtitle "$BACKTITLE" --title "Container" --msgbox "Container $CT_ID already exists." 8 50
+        ask_int CT_ID "Container" "Container ID:" 100
+    done
+}
+pve_store_menu() {   # pve_store_menu VAR content "Question"
+    local stores=() st
+    while read -r st; do stores+=("$st" "$st"); done < <(pvesm status -content "$2" 2>/dev/null | awk 'NR>1 && $3=="active"{print $1}')
+    if [ "${#stores[@]}" -gt 0 ]; then ask_menu "$1" "Storage" "$3" "${!1}" "${stores[@]}"
+    else ask_req "$1" "Storage" "$3"; fi
+}
+edit_storage()  { pve_store_menu CT_STORAGE rootdir "Storage for the container's disk:"; }
+edit_tstorage() { pve_store_menu CT_TEMPLATE_STORAGE vztmpl "Storage for the Debian template:"; }
+edit_hostname() {
+    ask_req CT_HOSTNAME "Container" "Hostname (also the Rivendell station name):"
+    while ! [[ "$CT_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; do
+        whiptail --backtitle "$BACKTITLE" --title "Container" --msgbox "Use letters, digits and hyphens only (no leading/trailing hyphen)." 8 70
+        ask_req CT_HOSTNAME "Container" "Hostname (also the Rivendell station name):"
+    done
+    CT_NAME="$CT_HOSTNAME"
+}
+edit_cores() { ask_int CT_CORES "Resources" "CPU cores:"; }
+edit_ram()   { ask_int CT_RAM "Resources" "Memory (MiB):" 512; }
+edit_swap()  { ask_int CT_SWAP "Resources" "Swap (MiB):" 0; }
+edit_disk()  { ask_int CT_DISK "Resources" "Disk size (GiB) — audio on a share doesn't count:" 4; }
+edit_bridge() {
     local br=() b
     case "$PLATFORM" in
-        incus) while read -r b; do br+=("$b" "$b"); done < <(incus network list -f csv | awk -F, '$2=="bridge"{print $1}') ;;
+        incus) while read -r b; do br+=("$b" "$b"); done < <(incus network list -f csv 2>/dev/null | awk -F, '$2=="bridge"{print $1}') ;;
         *)     while read -r b; do br+=("$b" "$b"); done < <(list_bridges) ;;
     esac
-    [ "$PLATFORM" = lxc ] && ! printf '%s\n' "${br[@]}" | grep -qx lxcbr0 && br+=(lxcbr0 "lxcbr0 (NAT — created by lxc-net)")
-    if [ "${#br[@]}" -gt 0 ]; then
-        ask_menu CT_BRIDGE "Network" "Network bridge:" "$CT_BRIDGE" "${br[@]}"
-    else
-        ask_req CT_BRIDGE "Network" "Network bridge:" "$CT_BRIDGE"
+    if [ "$PLATFORM" = lxc ] && ! printf '%s\n' "${br[@]}" | grep -qx lxcbr0; then
+        br+=(lxcbr0 "lxcbr0 (NAT — created by lxc-net)")
     fi
-    ask_req CT_IP "Network" "IPv4 address: 'dhcp' or CIDR (e.g. 192.168.1.50/24).\nOther stations need a stable address to reach this server." "$CT_IP"
+    if [ "${#br[@]}" -gt 0 ]; then ask_menu CT_BRIDGE "Network" "Network bridge:" "$CT_BRIDGE" "${br[@]}"
+    else ask_req CT_BRIDGE "Network" "Network bridge:"; fi
+}
+edit_ip() {
+    local q="IPv4 address: 'dhcp' or CIDR (e.g. 192.168.1.50/24).\nOther stations need a stable address to reach this server."
+    ask_req CT_IP "Network" "$q"
+    while [ "$CT_IP" != dhcp ] && ! [[ "$CT_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; do
+        whiptail --backtitle "$BACKTITLE" --title "Network" --msgbox "Enter 'dhcp' or an address like 192.168.1.50/24." 8 60
+        ask_req CT_IP "Network" "$q"
+    done
     if [ "$CT_IP" != dhcp ]; then
         ask_req CT_GW "Network" "Gateway:" "${CT_GW:-$(echo "$CT_IP" | sed -E 's#\.[0-9]+/[0-9]+$#.1#')}"
         ask CT_DNS "Network" "DNS server(s), space separated (blank = gateway):" "${CT_DNS:-$CT_GW}"
     fi
-    ask_pass CT_ROOT_PASSWORD "Access" "Root password for the container (blank = none; use the console):" yes
+}
+edit_rootpw() { ask_pass CT_ROOT_PASSWORD "Access" "Root password for the container (blank = none; use the console):" yes force; }
+edit_sshkey() {
     ask CT_SSH_KEY_FILE "Access" "SSH public key file for root (blank = none):" \
         "${CT_SSH_KEY_FILE:-$(ls /root/.ssh/id_*.pub 2>/dev/null | head -1 || true)}"
-    ask RD_TZ "Time zone" "Time zone:" "$RD_TZ"
+    while [ -n "$CT_SSH_KEY_FILE" ] && [ ! -r "$CT_SSH_KEY_FILE" ]; do
+        whiptail --backtitle "$BACKTITLE" --title "Access" --msgbox "Can't read '$CT_SSH_KEY_FILE'." 8 60
+        ask CT_SSH_KEY_FILE "Access" "SSH public key file for root (blank = none):"
+    done
 }
-
-questions_rivendell() {
+edit_tz() { ask RD_TZ "Time zone" "Time zone (e.g. Australia/Melbourne):"; }
+edit_version() {
     local vs=() v
     for v in "${VERSIONS[@]}"; do vs+=("$v" "Rivendell $v"); done
-    [ "${#VERSIONS[@]}" -gt 1 ] && ask_menu RD_VERSION "Rivendell" "Version to install:" "$RD_VERSION" "${vs[@]}"
-
+    ask_menu RD_VERSION "Rivendell" "Version to install:" "$RD_VERSION" "${vs[@]}"
+}
+edit_db() {
     ask_menu RD_DB_MODE "Rivendell" "Is this a new Rivendell system, or joining an existing one?" "$RD_DB_MODE" \
         new      "New system — create a database in this container" \
         existing "Join an existing system — use its database server"
-
     if [ "$RD_DB_MODE" = new ]; then
-        ask_req RD_DB_NAME "Database" "Database name:" "$RD_DB_NAME"
-        ask_req RD_DB_USER "Database" "Database user:" "$RD_DB_USER"
-        ask_pass RD_DB_PASS "Database" "Password for ${RD_DB_USER} (blank = generate one):" yes
-        ask_yn RD_DB_REMOTE "Database" "Let other stations connect to this database over the network?\n\n(MariaDB listens on all interfaces; '${RD_DB_USER}'@'%' is created.)" "$RD_DB_REMOTE"
-        ask_yn RD_GEN_AUDIO "Database" "Generate test-tone carts in the new library?" "$RD_GEN_AUDIO"
+        ask_req RD_DB_NAME "Database" "Database name:"
+        ask_req RD_DB_USER "Database" "Database user:"
+        ask_pass RD_DB_PASS "Database" "Password for ${RD_DB_USER} (blank = generate one):" yes force
+        ask_yn RD_DB_REMOTE "Database" "Let other stations connect to this database over the network?\n\n(MariaDB listens on all interfaces; '${RD_DB_USER}'@'%' is created.)"
+        ask_yn RD_GEN_AUDIO "Database" "Generate test-tone carts in the new library?"
     else
-        ask_req RD_DB_HOST "Database" "Database server (hostname or IP; port 3306):" "$RD_DB_HOST"
-        ask_req RD_DB_NAME "Database" "Database name:" "$RD_DB_NAME"
-        ask_req RD_DB_USER "Database" "Database user:" "$RD_DB_USER"
-        ask_pass RD_DB_PASS "Database" "Password for ${RD_DB_USER}@${RD_DB_HOST}:"
-        ask RD_EXEMPLAR "Station" "If '${CT_HOSTNAME}' isn't in the database yet it'll be added as a new\nstation. Copy its settings from which existing station?\n\n(blank = the first station alphabetically)" "$RD_EXEMPLAR"
-        ask_yn RD_DB_UPGRADE "Database" "Upgrade the database schema if it's older than Rivendell ${RD_VERSION} needs?\n\nOnly say yes if every station on this database is being moved to ${RD_VERSION}." "$RD_DB_UPGRADE"
-        ask_req RD_SYSTEM_PASSWORD "Station" "Rivendell system password (rd.conf [Identity] Password).\nMust match your other stations:" "$RD_SYSTEM_PASSWORD"
+        ask_req RD_DB_HOST "Database" "Database server (hostname or IP; port 3306):"
+        ask_req RD_DB_NAME "Database" "Database name:"
+        ask_req RD_DB_USER "Database" "Database user:"
+        ask_pass RD_DB_PASS "Database" "Password for ${RD_DB_USER}@${RD_DB_HOST}:" no force
+        ask RD_EXEMPLAR "Station" "If '${CT_HOSTNAME}' isn't in the database yet it'll be added as a new\nstation. Copy its settings from which existing station?\n\n(blank = the first station alphabetically)"
+        ask_yn RD_DB_UPGRADE "Database" "Upgrade the database schema if it's older than Rivendell ${RD_VERSION} needs?\n\nOnly say yes if every station on this database is being moved to ${RD_VERSION}."
+        ask_req RD_SYSTEM_PASSWORD "Station" "Rivendell system password (rd.conf [Identity] Password).\nMust match your other stations:"
     fi
 }
-
-questions_audio() {
+edit_audio() {
     ask_menu AUDIO_MODE "Audio storage" "Where should the audio store (/var/snd) live?" "$AUDIO_MODE" \
         local   "Inside the container's disk" \
         hostdir "A directory on this host (bind-mounted)" \
         nfs     "An NFS share (mounted on this host, passed through)" \
         smb     "An SMB/CIFS share (mounted on this host, passed through)"
-
     case "$AUDIO_MODE" in
         hostdir)
             ask_req AUDIO_HOSTDIR "Audio storage" "Host directory to use as /var/snd:" "${AUDIO_HOSTDIR:-/srv/rivendell/snd}"
@@ -403,79 +442,174 @@ questions_audio() {
             ask_req SMB_SERVER "SMB" "SMB server (hostname or IP):" "${SMB_SERVER:-}"
             ask_req SMB_SHARE "SMB" "Share name:" "${SMB_SHARE:-snd}"
             ask_req SMB_USER "SMB" "Username:" "${SMB_USER:-}"
-            ask_pass SMB_PASS "SMB" "Password for ${SMB_USER}:"
+            ask_pass SMB_PASS "SMB" "Password for ${SMB_USER}:" no force
             ask SMB_DOMAIN "SMB" "Domain/workgroup (blank = none):" "${SMB_DOMAIN:-}"
             ask SMB_VERS "SMB" "SMB protocol version (blank = negotiate):" "${SMB_VERS:-}"
             ;;
     esac
-
     if [ "$AUDIO_MODE" != local ]; then
-        ask_req RD_UID "Audio storage" "UID of the 'rivendell' user. Must match your other stations\nand the file owner on the share (run 'id rivendell' on another station):" "$RD_UID"
-        ask_req RD_GID "Audio storage" "GID of the 'rivendell' group:" "$RD_GID"
+        ask_int RD_UID "Audio storage" "UID of the 'rivendell' user. Must match your other stations\nand the file owner on the share (run 'id rivendell' on another station):"
+        ask_int RD_GID "Audio storage" "GID of the 'rivendell' group:"
     fi
 }
+edit_jack() {
+    ask_yn RD_JACK "Audio engine" "Run JACK with the dummy driver?\n\nA container has no sound card. With JACK, caed has an audio device so\nrdvairplayd and RDCatch play-out/record can run (e.g. into a streaming\nencoder). Say no for a pure database/import server."
+}
+edit_sshd()    { ask_yn RD_SSH "Extras" "Install an SSH server in the container?"; }
+edit_hold()    { ask_yn RD_HOLD "Extras" "Hold the Rivendell packages at ${RD_VERSION} (recommended for production)?"; }
+edit_cfgtool() { ask_yn RD_CONFIG_TOOL "Extras" "Install the rivendell-config admin tool in the container?"; }
 
-questions_extras() {
-    ask_yn RD_JACK "Audio engine" "Run JACK with the dummy driver?\n\nA container has no sound card. With JACK, caed has an audio device so\nrdvairplayd and RDCatch play-out/record can run (e.g. into a streaming\nencoder). Say no for a pure database/import server." "$RD_JACK"
-    ask_yn RD_SSH "Extras" "Install an SSH server in the container?" "$RD_SSH"
-    ask_yn RD_HOLD "Extras" "Hold the Rivendell packages at ${RD_VERSION} (recommended for production)?" "$RD_HOLD"
-    ask_yn RD_CONFIG_TOOL "Extras" "Install the rivendell-config admin tool in the container?" "$RD_CONFIG_TOOL"
+# Advanced mode: walk through every setting once, then review.
+questions_all() {
+    if [ "$PLATFORM" = proxmox ]; then edit_ctid; edit_storage; edit_tstorage; fi
+    edit_hostname; edit_cores; edit_ram
+    if [ "$PLATFORM" = proxmox ]; then edit_swap; fi
+    if [ "$PLATFORM" != lxc ]; then edit_disk; fi
+    edit_bridge; edit_ip; edit_rootpw; edit_sshkey; edit_tz
+    if [ "${#VERSIONS[@]}" -gt 1 ]; then edit_version; fi
+    edit_db; edit_audio; edit_jack; edit_sshd; edit_hold; edit_cfgtool
 }
 
-validate_answers() {
-    for v in CT_CORES CT_RAM CT_DISK RD_UID RD_GID; do is_int "${!v}" || die "$v must be a number (got '${!v}')."; done
-    [[ "$CT_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || die "Invalid hostname '$CT_HOSTNAME'."
+# ── Validation + derived values ─────────────────────────────────────────────
+# Prints the first problem found (nothing if the answers are usable).
+answer_problem() {
+    local v
+    for v in CT_CORES CT_RAM CT_DISK CT_SWAP RD_UID RD_GID; do
+        is_int "${!v}" || { echo "$v must be a number (got '${!v}')."; return; }
+    done
+    [[ "$CT_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || { echo "Invalid hostname '$CT_HOSTNAME'."; return; }
     if [ "$CT_IP" != dhcp ]; then
-        [[ "$CT_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || die "IP must be 'dhcp' or CIDR like 192.168.1.50/24."
-        [ -n "$CT_GW" ] || die "A static IP needs a gateway (CT_GW)."
+        [[ "$CT_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || { echo "IP must be 'dhcp' or CIDR like 192.168.1.50/24."; return; }
+        [ -n "$CT_GW" ] || { echo "A static IP needs a gateway."; return; }
     fi
-    [ "$RD_UID" -lt 65535 ] && [ "$RD_GID" -lt 65535 ] || die "RD_UID/RD_GID must be below 65535."
-    [ "$RD_DB_MODE" = existing ] && [ -z "$RD_DB_HOST" ] && die "RD_DB_HOST is required to join an existing system."
+    if [ "$RD_UID" -ge 65535 ] || [ "$RD_GID" -ge 65535 ]; then echo "The rivendell UID/GID must be below 65535."; return; fi
+    if [ "$RD_DB_MODE" = existing ]; then
+        [ -n "$RD_DB_HOST" ] || { echo "Joining an existing system needs the database server."; return; }
+        [ -n "$RD_DB_PASS" ] || { echo "Joining an existing system needs the database password."; return; }
+    fi
     case "$PLATFORM" in
         proxmox)
-            is_int "$CT_ID" || die "CT_ID must be a number."
-            pct status "$CT_ID" >/dev/null 2>&1 && die "Container $CT_ID already exists."
-            [ -n "$CT_STORAGE" ] || die "No Proxmox storage for container disks found."
-            [ -n "$CT_TEMPLATE_STORAGE" ] || die "No Proxmox storage for templates found."
+            is_int "$CT_ID" || { echo "Container ID must be a number."; return; }
+            if pct status "$CT_ID" >/dev/null 2>&1; then echo "Container $CT_ID already exists."; return; fi
+            [ -n "$CT_STORAGE" ] || { echo "No Proxmox storage for container disks found."; return; }
+            [ -n "$CT_TEMPLATE_STORAGE" ] || { echo "No Proxmox storage for templates found."; return; }
             ;;
-        incus) incus info "$CT_NAME" >/dev/null 2>&1 && die "Incus instance '$CT_NAME' already exists." ;;
-        lxc)   lxc-info -n "$CT_NAME" >/dev/null 2>&1 && die "LXC container '$CT_NAME' already exists." ;;
+        incus) if incus info "$CT_NAME" >/dev/null 2>&1; then echo "Incus instance '$CT_NAME' already exists."; return; fi ;;
+        lxc)   if lxc-info -n "$CT_NAME" >/dev/null 2>&1; then echo "LXC container '$CT_NAME' already exists."; return; fi ;;
     esac
-    if [ -n "$CT_SSH_KEY_FILE" ]; then
-        [ -r "$CT_SSH_KEY_FILE" ] || die "SSH key file '$CT_SSH_KEY_FILE' not readable."
-    fi
+    if [ -n "$CT_SSH_KEY_FILE" ] && [ ! -r "$CT_SSH_KEY_FILE" ]; then echo "SSH key file '$CT_SSH_KEY_FILE' isn't readable."; return; fi
     case "$AUDIO_MODE" in
-        local) AUDIO_DESC="local, inside the container" ;;
-        hostdir) AUDIO_DESC="host dir ${AUDIO_HOSTDIR}" ;;
-        nfs) AUDIO_DESC="NFS ${NFS_SERVER}:${NFS_EXPORT}" ;;
-        smb) AUDIO_DESC="SMB //${SMB_SERVER}/${SMB_SHARE}" ;;
-        *) die "AUDIO_MODE must be local, hostdir, nfs or smb." ;;
+        local|hostdir|nfs|smb) ;;
+        *) echo "Audio storage must be local, hostdir, nfs or smb."; return ;;
     esac
+    case "$AUDIO_MODE" in
+        hostdir) [ -n "${AUDIO_HOSTDIR:-}" ] || echo "Choose a host directory for the audio store." ;;
+        nfs) [ -n "${NFS_SERVER:-}" ] && [ -n "${NFS_EXPORT:-}" ] || echo "NFS needs a server and export path." ;;
+        smb) [ -n "${SMB_SERVER:-}" ] && [ -n "${SMB_SHARE:-}" ] && [ -n "${SMB_USER:-}" ] || echo "SMB needs a server, share and username." ;;
+    esac
+    true
+}
+
+audio_desc() {
+    case "$AUDIO_MODE" in
+        local)   echo "local, inside the container" ;;
+        hostdir) echo "host dir ${AUDIO_HOSTDIR:-}" ;;
+        nfs)     echo "NFS ${NFS_SERVER:-}:${NFS_EXPORT:-}" ;;
+        smb)     echo "SMB //${SMB_SERVER:-}/${SMB_SHARE:-}" ;;
+        *)       echo "$AUDIO_MODE" ;;
+    esac
+}
+db_desc() {
+    if [ "$RD_DB_MODE" = new ]; then
+        echo "New: ${RD_DB_USER}@localhost/${RD_DB_NAME}$([ "$RD_DB_REMOTE" = yes ] && echo ', network access' || true)"
+    else
+        echo "Join: ${RD_DB_USER}@${RD_DB_HOST:-?}/${RD_DB_NAME}$([ "$RD_DB_UPGRADE" = yes ] && echo ', upgrade schema' || true)"
+    fi
+}
+onoff() { [ "$1" = yes ] && echo on || echo off; }
+
+finalise_answers() {
+    CT_NAME="$CT_HOSTNAME"
+    AUDIO_DESC=$(audio_desc)
     HOST_SND="${AUDIO_HOSTDIR:-/mnt/rivendell/${CT_NAME}-snd}"
 }
 
-confirm_summary() {
-    local id_line="" db
-    [ "$PLATFORM" = proxmox ] && id_line="ID ${CT_ID}, storage ${CT_STORAGE}, "
-    if [ "$RD_DB_MODE" = new ]; then
-        db="New: ${RD_DB_USER}@localhost/${RD_DB_NAME}$([ "$RD_DB_REMOTE" = yes ] && echo ', network access' || true)"
-    else
-        db="Existing: ${RD_DB_USER}@${RD_DB_HOST}/${RD_DB_NAME}$([ "$RD_DB_UPGRADE" = yes ] && echo ', upgrade schema' || true)"
+# ── Review menu ──────────────────────────────────────────────────────────────
+# Runs an editor in a subshell so Cancel (or Esc) anywhere inside it throws the
+# half-made edit away; on success the new values are copied back.
+run_editor() {
+    local state; state=$(mktemp)
+    if ( IN_EDITOR=1; "edit_$1"
+         compgen -v | grep -E '^(CT_|RD_|AUDIO_|NFS_|SMB_)' | while read -r v; do declare -p "$v"; done \
+           | sed 's/^declare /declare -g /' > "$state" ); then
+        # shellcheck disable=SC1090
+        . "$state"
     fi
-    SUMMARY="Platform:   ${PLATFORM_LABEL}
-Container:  ${CT_HOSTNAME} (${id_line}${CT_CORES} CPU, ${CT_RAM} MiB$([ "$PLATFORM" != lxc ] && echo ", ${CT_DISK} GiB" || true))
-Network:    ${CT_BRIDGE}, ${CT_IP}$([ "$CT_IP" != dhcp ] && echo " via ${CT_GW}" || true)
-Rivendell:  ${RD_VERSION}$([ "$RD_HOLD" = yes ] && echo ' (held)' || true)
-Database:   ${db}
-Audio:      ${AUDIO_DESC}$([ "$AUDIO_MODE" != local ] && echo " → /var/snd, rivendell ${RD_UID}:${RD_GID}" || true)
-JACK:       $([ "$RD_JACK" = yes ] && echo 'dummy driver' || echo 'off')
-SSH:        ${RD_SSH}$([ -n "$CT_SSH_KEY_FILE" ] && echo " (key: ${CT_SSH_KEY_FILE})" || true)"
-    if [ "$UNATTENDED" = 1 ]; then
-        printf '%s\n' "$SUMMARY"
-    else
-        whiptail --backtitle "$BACKTITLE" --title "Ready to install" --yes-button "Install" --no-button "Cancel" \
-            --yesno "${SUMMARY}\n\nCreate the container and install?" 20 78 || cancelled
-    fi
+    rm -f "$state"
+}
+
+row() { printf '%-15s %s' "$1" "$2"; }
+
+review_menu() {
+    local choice="install" problem lines h list items
+    while true; do
+        items=(install ">> Install with these settings" - "")
+        if [ "$PLATFORM" = proxmox ]; then
+            items+=(ctid "$(row 'Container ID' "$CT_ID")"
+                    storage "$(row 'Disk storage' "$CT_STORAGE")"
+                    tstorage "$(row 'Template store' "$CT_TEMPLATE_STORAGE")")
+        fi
+        items+=(hostname "$(row 'Hostname' "$CT_HOSTNAME")"
+                cores "$(row 'CPU cores' "$CT_CORES")"
+                ram "$(row 'Memory' "${CT_RAM} MiB")")
+        [ "$PLATFORM" = proxmox ] && items+=(swap "$(row 'Swap' "${CT_SWAP} MiB")")
+        [ "$PLATFORM" != lxc ] && items+=(disk "$(row 'Disk' "${CT_DISK} GiB")")
+        items+=(bridge "$(row 'Bridge' "$CT_BRIDGE")"
+                ip "$(row 'IPv4' "$CT_IP$([ "$CT_IP" != dhcp ] && echo " via $CT_GW" || true)")"
+                rootpw "$(row 'Root password' "$([ -n "$CT_ROOT_PASSWORD" ] && echo set || echo 'none (console only)')")"
+                sshkey "$(row 'SSH key' "${CT_SSH_KEY_FILE:-none}")"
+                tz "$(row 'Time zone' "$RD_TZ")")
+        [ "${#VERSIONS[@]}" -gt 1 ] && items+=(version "$(row 'Rivendell' "$RD_VERSION")")
+        items+=(db "$(row 'Database' "$(db_desc)")"
+                audio "$(row 'Audio store' "$(audio_desc)$([ "$AUDIO_MODE" != local ] && echo ", uid $RD_UID" || true)")"
+                jack "$(row 'JACK (dummy)' "$(onoff "$RD_JACK")")"
+                sshd "$(row 'SSH server' "$(onoff "$RD_SSH")")"
+                hold "$(row 'Hold packages' "$(onoff "$RD_HOLD")")"
+                cfgtool "$(row 'Admin TUI' "$(onoff "$RD_CONFIG_TOOL")")")
+
+        lines=$(tput lines 2>/dev/null || echo 24); is_int "$lines" || lines=24
+        h=$(( lines - 2 )); [ "$h" -gt 32 ] && h=32
+        list=$(( h - 8 )); [ "$list" -lt 5 ] && list=5
+        choice=$(whiptail --backtitle "$BACKTITLE" --title "Ready to install" --notags \
+            --ok-button "Select" --cancel-button "Quit" --default-item "$choice" \
+            --menu "Rivendell ${RD_VERSION} on ${PLATFORM_LABEL}. Select a setting to change it:" \
+            "$h" 78 "$list" "${items[@]}" 3>&1 1>&2 2>&3) || cancelled
+
+        case "$choice" in
+            -) choice=install ;;
+            install)
+                problem=$(answer_problem)
+                if [ -z "$problem" ]; then return; fi
+                whiptail --backtitle "$BACKTITLE" --title "Can't install yet" --msgbox "$problem" 10 70
+                ;;
+            jack)    RD_JACK=$([ "$RD_JACK" = yes ] && echo no || echo yes) ;;
+            sshd)    RD_SSH=$([ "$RD_SSH" = yes ] && echo no || echo yes) ;;
+            hold)    RD_HOLD=$([ "$RD_HOLD" = yes ] && echo no || echo yes) ;;
+            cfgtool) RD_CONFIG_TOOL=$([ "$RD_CONFIG_TOOL" = yes ] && echo no || echo yes) ;;
+            *)       run_editor "$choice" ;;
+        esac
+    done
+}
+
+print_summary() {
+    printf '%s\n' \
+        "Platform:   ${PLATFORM_LABEL}" \
+        "Container:  ${CT_HOSTNAME}$([ "$PLATFORM" = proxmox ] && echo " (ID ${CT_ID}, ${CT_STORAGE})" || true), ${CT_CORES} CPU, ${CT_RAM} MiB$([ "$PLATFORM" != lxc ] && echo ", ${CT_DISK} GiB" || true)" \
+        "Network:    ${CT_BRIDGE}, ${CT_IP}$([ "$CT_IP" != dhcp ] && echo " via ${CT_GW}" || true)" \
+        "Rivendell:  ${RD_VERSION}$([ "$RD_HOLD" = yes ] && echo ' (held)' || true)" \
+        "Database:   $(db_desc)" \
+        "Audio:      ${AUDIO_DESC}$([ "$AUDIO_MODE" != local ] && echo " → /var/snd, rivendell ${RD_UID}:${RD_GID}" || true)" \
+        "JACK:       $(onoff "$RD_JACK")    SSH: $(onoff "$RD_SSH")    Admin TUI: $(onoff "$RD_CONFIG_TOOL")"
 }
 
 # ── Host-side audio storage ──────────────────────────────────────────────────
