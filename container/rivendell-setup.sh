@@ -95,7 +95,10 @@ ARCH=$(dpkg --print-architecture)
 STATION=$(hostname -s)
 [ "$RD_REPO_BASE" = "${RD_REPO_BASE%/}" ] && RD_REPO_BASE="$RD_REPO_BASE/"
 if [ "$RD_DB_MODE" = new ] && [ -z "$RD_DB_PASS" ]; then
-    RD_DB_PASS=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 20)
+    # Read a fixed amount first: `tr </dev/urandom | head` gets SIGPIPE, which
+    # pipefail turns into a failure.
+    RD_DB_PASS=$(head -c 1024 /dev/urandom | tr -dc 'A-Za-z0-9')
+    RD_DB_PASS=${RD_DB_PASS:0:20}
     GENERATED_DB_PASS=1
 fi
 
