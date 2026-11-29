@@ -372,8 +372,16 @@ if systemctl is-active -q rivendell; then ok "rivendell.service is running"
 else warn "rivendell.service is not running — see: journalctl -u rivendell"; fi
 
 if [ "$RD_HOLD" = yes ]; then
-    apt-mark hold $(dpkg-query -W -f='${Package}\n' 'rivendell*' 2>/dev/null) >/dev/null
-    ok "Rivendell packages held at ${RD_VERSION}"
+    # Only packages that are actually installed: `dpkg-query -W 'rivendell*'`
+    # also lists ones apt merely knows about (e.g. rivendell-pypad:arm64 from
+    # the repo index), which apt-mark refuses to hold.
+    mapfile -t held < <(dpkg-query -W -f='${Status}\t${Package}\n' 'rivendell*' 2>/dev/null \
+        | awk -F'\t' '$1 == "install ok installed" {print $2}' | sort -u)
+    if [ "${#held[@]}" -gt 0 ] && apt-mark hold "${held[@]}" >/dev/null; then
+        ok "Held at ${RD_VERSION}: ${held[*]}"
+    else
+        warn "Couldn't hold the Rivendell packages — run: apt-mark hold rivendell"
+    fi
 fi
 if [ "$RD_CONFIG_TOOL" = yes ]; then
     if curl -fsSL "$RD_CONFIG_TOOL_URL" -o /usr/local/bin/rivendell-config; then
