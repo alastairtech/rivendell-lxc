@@ -628,7 +628,6 @@ yesno_word() { [ "$1" = yes ] && echo on || echo off; }
 
 review_rows() {
     R_TAGS=(); R_LABELS=(); R_VALUES=(); R_LINE=()
-    rrow install "" ""
     rsection "Container"
     [ "$PLATFORM" = proxmox ] && rrow ctid "Container ID" "$CT_ID"
     rrow hostname "Hostname" "$CT_HOSTNAME"
@@ -665,7 +664,8 @@ review_rows() {
     rsection "Extras"
     rrow cfgtool    "rivendell-config" "$(yesno_word "$RD_CONFIG_TOOL")"
     rrow adminagent "Rivendell Admin"  "$([ "$RD_ADMIN_AGENT" = yes ] && echo 'on (asks for the install command)' || echo off)"
-    true
+    rsection ""
+    rrow install "" ""
 }
 
 # layout_rows WIDTH -> items[] for whiptail: "  Label      value", headings flush left.
@@ -695,7 +695,7 @@ layout_rows() {
         case "${R_TAGS[i]}" in
             install) items+=(install ">> Install with these settings") ;;
             \#*)
-                hd="${rule}${rule} ${R_LABELS[i]} "
+                if [ -n "${R_LABELS[i]}" ]; then hd="${rule}${rule} ${R_LABELS[i]} "; else hd=""; fi
                 while [ "${#hd}" -lt "$rowmax" ]; do hd+="$rule"; done
                 items+=("${R_TAGS[i]}" "$hd")
                 ;;
@@ -710,7 +710,7 @@ review_menu() {
         review_rows
         # Width: enough for the widest row, within the terminal.
         layout_rows 999
-        text="Select a setting to change it, or Install to begin:"
+        text="Select a setting to change it, then Install at the bottom:"
         longest=${#text}
         for (( i = 1; i < ${#items[@]}; i += 2 )); do [ "${#items[i]}" -gt "$longest" ] && longest=${#items[i]}; done
         w=$(clamp_w $(( longest + 10 ))); [ "$w" -lt 64 ] && w=$(clamp_w 64)

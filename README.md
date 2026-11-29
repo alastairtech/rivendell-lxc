@@ -40,19 +40,19 @@ Before anything is created you get a **Ready to install** menu. It lists every
 setting with its current value:
 
 ```
- >> Install with these settings
- Container ID    105
- Hostname        rivendell
- CPU cores       2
- Memory          2048 MiB
- Disk            16 GiB
- IPv4            dhcp
- SSH key         none
- Database        New: rduser@localhost/Rivendell, network access
- Audio store     local, inside the container
- JACK (dummy)    on
- SSH server      on
+ ── Container ─────────────────────────────────
+   Container ID       105
+   Hostname           rivendell
+ ── Resources ─────────────────────────────────
+   CPU cores          2
+   Memory             2048 MiB
  ...
+ ── Rivendell ─────────────────────────────────
+   Database           new on this server, open to the network
+   DB password        DEFAULT (insecure, testing only)
+ ...
+ ──────────────────────────────────────────────
+ >> Install with these settings
 ```
 
 - **Editing:** select a line to change it. On/off options flip straight away.
