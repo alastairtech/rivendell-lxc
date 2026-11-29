@@ -75,6 +75,19 @@ setting with its current value:
 - OpenSSH, and the [`rivendell-config`](https://github.com/alastairtech/rivendell-arm)
   admin TUI at `/usr/local/bin/rivendell-config`.
 - The Rivendell packages are held with `apt-mark hold` (optional).
+- The [Rivendell Admin](https://github.com/alastairtech/rivendell-admin) station
+  agent (optional, off by default). With **Rivendell Admin** switched on, after
+  the install finishes you're asked to paste the install command from Rivendell
+  Admin (*System → Rivendell connection → Create install command*, or a station's
+  *Install link*).
+  - **Why at the end:** the command works once and expires after an hour, so
+    create it at that point.
+  - **What runs:** only the install link (`…/api/agent/install/<token>`) is taken
+    from what you paste; nothing else in it runs. It's fetched and run as root
+    in the container.
+  - **Plain `http://` links:** you're warned first.
+  - **If it fails:** you can paste a new command or skip.
+  - **Skipping:** the final summary shows how to connect it later.
 
 A summary is written to `/root/rivendell-credentials.txt` (mode 600), and the full log
 is at `/var/log/rivendell-lxc-setup.log`.
@@ -166,6 +179,8 @@ SETUP_MODE=advanced ./install.sh -y
 | `SMB_SERVER` / `SMB_SHARE` / `SMB_USER` / `SMB_PASS` / `SMB_DOMAIN` / `SMB_VERS` | | |
 | `RD_UID` / `RD_GID` | `150` / `150` | |
 | `RD_JACK` / `RD_SSH` / `RD_HOLD` / `RD_CONFIG_TOOL` | `yes` | |
+| `RD_ADMIN_AGENT` | `no` | Install the Rivendell Admin station agent at the end |
+| `RD_ADMIN_AGENT_CMD` | – | The install command from Rivendell Admin, for unattended runs. Without it you're prompted, or with `-y` shown how to do it later. |
 | `RD_TZ` | host's zone | |
 | `RD_REPO_BASE` / `RD_REPO_SUITE` | `https://repo.edgeradio.org.au/rivendell-trixie/` / `stable` | |
 | `RD_LXC_RAW_BASE` | this repo on GitHub | Where `container/rivendell-setup.sh` is fetched from when it isn't next to `install.sh` |

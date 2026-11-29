@@ -313,6 +313,7 @@ Continue?" 15 66 || cancelled
     : "${RD_DB_UPGRADE:=no}"; : "${RD_EXEMPLAR:=}"; : "${RD_SYSTEM_PASSWORD:=letmein}"
     : "${AUDIO_MODE:=local}"; : "${RD_UID:=150}"; : "${RD_GID:=150}"
     : "${RD_JACK:=yes}"; : "${RD_SSH:=yes}"; : "${RD_HOLD:=yes}"; : "${RD_CONFIG_TOOL:=yes}"
+    : "${RD_ADMIN_AGENT:=no}"; : "${RD_ADMIN_AGENT_CMD:=}"
     : "${RD_TZ:=$(host_tz)}"; : "${CT_ROOT_PASSWORD:=}"; : "${CT_SSH_KEY_FILE:=}"
     : "${RD_DB_PASS:=hackme}"   # Rivendell's stock rd.conf credentials: rduser / hackme / Rivendell
 
@@ -496,6 +497,9 @@ edit_jack() {
 edit_sshd()    { ask_yn RD_SSH "Extras" "Install an SSH server in the container?"; }
 edit_hold()    { ask_yn RD_HOLD "Extras" "Hold the Rivendell packages at ${RD_VERSION} (recommended for production)?"; }
 edit_cfgtool() { ask_yn RD_CONFIG_TOOL "Extras" "Install the rivendell-config admin tool in the container?"; }
+edit_admin_agent() {
+    ask_yn RD_ADMIN_AGENT "Rivendell Admin" "Connect this server to Rivendell Admin (the web interface)?\n\nAt the end of the install you'll be asked to paste the install command\nfrom Rivendell Admin: System → Rivendell connection → Create install\ncommand. It works once and expires after an hour, so create it then."
+}
 
 # Advanced mode: walk through every setting once, then review.
 questions_all() {
@@ -505,7 +509,7 @@ questions_all() {
     if [ "$PLATFORM" != lxc ]; then edit_disk; fi
     edit_bridge; edit_ip; edit_rootpw; edit_sshkey; edit_tz
     if [ "${#VERSIONS[@]}" -gt 1 ]; then edit_version; fi
-    edit_db; edit_audio; edit_jack; edit_sshd; edit_hold; edit_cfgtool
+    edit_db; edit_audio; edit_jack; edit_sshd; edit_hold; edit_cfgtool; edit_admin_agent
 }
 
 # ── Validation + derived values ─────────────────────────────────────────────
@@ -636,7 +640,8 @@ review_menu() {
                 jack "$(row 'JACK (dummy)' "$(onoff "$RD_JACK")")"
                 sshd "$(row 'SSH server' "$(onoff "$RD_SSH")")"
                 hold "$(row 'Hold packages' "$(onoff "$RD_HOLD")")"
-                cfgtool "$(row 'Admin TUI' "$(onoff "$RD_CONFIG_TOOL")")")
+                cfgtool "$(row 'Admin TUI' "$(onoff "$RD_CONFIG_TOOL")")"
+                adminagent "$(row 'Rivendell Admin' "$([ "$RD_ADMIN_AGENT" = yes ] && echo 'on (paste install command at the end)' || echo off)")")
 
         # Fit the menu to its contents: every row visible when the terminal is
         # tall enough (scrolls otherwise), wide enough for the longest value.
@@ -668,6 +673,7 @@ review_menu() {
             sshd)    RD_SSH=$([ "$RD_SSH" = yes ] && echo no || echo yes) ;;
             hold)    RD_HOLD=$([ "$RD_HOLD" = yes ] && echo no || echo yes) ;;
             cfgtool) RD_CONFIG_TOOL=$([ "$RD_CONFIG_TOOL" = yes ] && echo no || echo yes) ;;
+            adminagent) RD_ADMIN_AGENT=$([ "$RD_ADMIN_AGENT" = yes ] && echo no || echo yes) ;;
             *)       run_editor "$choice" ;;
         esac
     done
@@ -681,7 +687,8 @@ print_summary() {
         "Rivendell:  ${RD_VERSION}$([ "$RD_HOLD" = yes ] && echo ' (held)' || true)" \
         "Database:   $(db_desc)" \
         "Audio:      ${AUDIO_DESC}$([ "$AUDIO_MODE" != local ] && echo " → /var/snd, rivendell ${RD_UID}:${RD_GID}" || true)" \
-        "JACK:       $(onoff "$RD_JACK")    SSH: $(onoff "$RD_SSH")    Admin TUI: $(onoff "$RD_CONFIG_TOOL")"
+        "JACK:       $(onoff "$RD_JACK")    SSH: $(onoff "$RD_SSH")    Admin TUI: $(onoff "$RD_CONFIG_TOOL")" \
+        "Rivendell Admin agent: $(onoff "$RD_ADMIN_AGENT")"
 }
 
 # ── Host-side audio storage ──────────────────────────────────────────────────
@@ -944,6 +951,103 @@ run_setup() {
     [ "$rc" = 0 ] && [ -n "$SETUP_RESULT" ] || die "Setup inside the container failed (log: /var/log/rivendell-lxc-setup.log in the container)."
 }
 
+# ── Rivendell Admin station agent ────────────────────────────────────────────
+# Rivendell Admin shows `curl -fsSL <url>/api/agent/install/<token> | sudo bash`.
+# Only that install link is taken from what's pasted (nothing else in it is
+# run), then fetched and run as root inside the container.
+admin_agent_url() {
+    grep -oE 'https?://[^[:space:]|;&<>"'"'"'`]+/api/agent/install/[A-Za-z0-9_-]{16,}' <<< "$1" | head -1 || true
+}
+
+admin_agent_enter_hint() {
+    case "$PLATFORM" in
+        proxmox) echo "pct exec $CT_ID -- bash -c 'curl -fsSL <install link> | bash'" ;;
+        incus)   echo "incus exec $CT_NAME -- bash -c 'curl -fsSL <install link> | bash'" ;;
+        lxc)     echo "lxc-attach -n $CT_NAME -- bash -c 'curl -fsSL <install link> | bash'" ;;
+    esac
+}
+
+run_admin_agent_install() {   # run_admin_agent_install <url> ; output to terminal + $AGENT_OUT
+    step "Installing the Rivendell Admin agent"
+    AGENT_OUT=$(mktemp)
+    local rc=0
+    ct_exec bash -c 'set -o pipefail; curl -fsSL "$1" | bash' _ "$1" </dev/null 2>&1 | tee "$AGENT_OUT" || rc=$?
+    return "$rc"
+}
+
+install_admin_agent() {
+    ADMIN_AGENT_STATUS="not selected"
+    [ "${RD_ADMIN_AGENT:-no}" = yes ] || return 0
+    ADMIN_AGENT_STATUS="not installed"
+    local cmd="${RD_ADMIN_AGENT_CMD:-}" url w prompt
+    prompt="Rivendell is installed. To connect it to Rivendell Admin:
+
+  1. In Rivendell Admin open System → Rivendell connection
+  2. Create install command (or the station's Install link)
+  3. Copy the command and paste it below
+
+It looks like:  curl -fsSL https://…/api/agent/install/… | sudo bash
+It works once and expires after an hour. Choose Skip to do it later."
+
+    while true; do
+        if [ -z "$cmd" ]; then
+            if [ "$UNATTENDED" = 1 ]; then
+                warn "Rivendell Admin agent not installed: set RD_ADMIN_AGENT_CMD, or run later:"
+                info "$(admin_agent_enter_hint)"
+                return 0
+            fi
+            w=$(clamp_w 110)
+            cmd=$(whiptail --backtitle "$BACKTITLE" --title "Rivendell Admin agent" \
+                --ok-button "Install" --cancel-button "Skip" \
+                --inputbox "$prompt" 16 "$w" "" 3>&1 1>&2 2>&3) || { ADMIN_AGENT_STATUS="skipped"; return 0; }
+        fi
+        url=$(admin_agent_url "$cmd")
+        if [ -z "$url" ]; then
+            if [ "$UNATTENDED" = 1 ]; then
+                warn "RD_ADMIN_AGENT_CMD doesn't contain a Rivendell Admin install link (…/api/agent/install/<token>)."
+                return 0
+            fi
+            whiptail --backtitle "$BACKTITLE" --title "Rivendell Admin agent" --msgbox \
+                "That doesn't contain a Rivendell Admin install link.\n\nIt should include  …/api/agent/install/<token>" 10 70
+            cmd=""; continue
+        fi
+        if [[ "$url" == http://* ]] && [ "$UNATTENDED" = 1 ]; then
+            warn "The Rivendell Admin link uses plain http:// — the agent and its key travel unencrypted."
+        elif [[ "$url" == http://* ]]; then
+            whiptail --backtitle "$BACKTITLE" --title "Unencrypted link" --defaultno \
+                --yes-button "Install anyway" --no-button "Go back" --yesno \
+"This link uses plain http://, so the agent and its key would travel
+unencrypted. Set PUBLIC_URL in Rivendell Admin to its https:// address
+and create a new command if you can." 11 74 || { cmd=""; continue; }
+        fi
+
+        if run_admin_agent_install "$url"; then
+            rm -f "$AGENT_OUT"
+            ADMIN_AGENT_STATUS="installed"
+            ok "Rivendell Admin agent installed"
+            return 0
+        fi
+        ADMIN_AGENT_STATUS="failed"
+        if [ "$UNATTENDED" = 1 ]; then
+            warn "The Rivendell Admin agent install failed (output above). Run it again later with a new link:"
+            info "$(admin_agent_enter_hint)"
+            rm -f "$AGENT_OUT"; return 0
+        fi
+        local tail_out; tail_out=$(tail -n 12 "$AGENT_OUT" | sed 's/\x1b\[[0-9;]*m//g'); rm -f "$AGENT_OUT"
+        if whiptail --backtitle "$BACKTITLE" --title "Agent install failed" \
+                --yes-button "Paste a new command" --no-button "Skip" --yesno \
+"The agent install didn't finish:
+
+${tail_out}
+
+Install links work only once, so create a new one in Rivendell Admin." 24 "$(clamp_w 100)"; then
+            cmd=""; continue
+        fi
+        ADMIN_AGENT_STATUS="failed"
+        return 0
+    done
+}
+
 final_summary() {
     local ip enter
     ip=$(sed -n 's/.*ip=\([^ ]*\).*/\1/p' <<< "$SETUP_RESULT")
@@ -964,6 +1068,13 @@ final_summary() {
     fi
     printf '  Audio       %s\n' "$AUDIO_DESC"
     [ "$RD_CONFIG_TOOL" = yes ] && printf '  Admin TUI   %s -- rivendell-config\n' "$enter"
+    if [ "$RD_ADMIN_AGENT" = yes ]; then
+        printf '  RD Admin    agent %s\n' "$ADMIN_AGENT_STATUS"
+        if [ "$ADMIN_AGENT_STATUS" != installed ]; then
+            info "To connect it later, create an install command in Rivendell Admin and run:"
+            info "  $(admin_agent_enter_hint)"
+        fi
+    fi
     echo
     [ "$AUDIO_MODE" = nfs ] || [ "$AUDIO_MODE" = smb ] && \
         info "The share is mounted on this host at $HOST_SND (see /etc/fstab) and passed into the container."
@@ -1008,6 +1119,7 @@ Install LXC (from your distribution's packages) and continue?" 11 66 || cancelle
     configure_static_ip
     wait_for_network
     run_setup
+    install_admin_agent
     final_summary
 }
 
