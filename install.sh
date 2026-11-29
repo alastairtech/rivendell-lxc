@@ -16,6 +16,12 @@
 
 set -Eeuo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# The dialogs use a few UTF-8 characters (… → ─); make sure lengths and
+# whiptail's drawing treat them as one character each.
+case "$(locale charmap 2>/dev/null)" in
+    UTF-8) ;;
+    *) locale -a 2>/dev/null | grep -qix 'c.utf-\?8' && export LC_CTYPE=C.UTF-8 ;;
+esac
 
 SCRIPT_VERSION="1.0.0"
 : "${RD_LXC_RAW_BASE:=https://raw.githubusercontent.com/alastairtech/rivendell-lxc/main}"
@@ -613,52 +619,113 @@ run_editor() {
     rm -f "$state"
 }
 
-row() { printf '%-15s %s' "$1" "$2"; }
+# Rows are collected as (tag, label, value) or section headings, then laid out
+# in two aligned columns once every label is known.
+R_TAGS=(); R_LABELS=(); R_VALUES=(); R_LINE=()
+rrow()    { R_TAGS+=("$1"); R_LABELS+=("$2"); R_VALUES+=("$3"); }
+rsection(){ R_TAGS+=("#$1"); R_LABELS+=("$1"); R_VALUES+=(""); }
+yesno_word() { [ "$1" = yes ] && echo on || echo off; }
+
+review_rows() {
+    R_TAGS=(); R_LABELS=(); R_VALUES=(); R_LINE=()
+    rrow install "" ""
+    rsection "Container"
+    [ "$PLATFORM" = proxmox ] && rrow ctid "Container ID" "$CT_ID"
+    rrow hostname "Hostname" "$CT_HOSTNAME"
+    if [ "$PLATFORM" = proxmox ]; then
+        rrow storage  "Disk storage"   "$CT_STORAGE"
+        rrow tstorage "Template store" "$CT_TEMPLATE_STORAGE"
+    fi
+    rsection "Resources"
+    rrow cores "CPU cores" "$CT_CORES"
+    rrow ram   "Memory"    "${CT_RAM} MiB"
+    [ "$PLATFORM" = proxmox ] && rrow swap "Swap" "${CT_SWAP} MiB"
+    [ "$PLATFORM" != lxc ] && rrow disk "Disk" "${CT_DISK} GiB"
+    rsection "Network & access"
+    rrow bridge "Bridge" "$CT_BRIDGE"
+    rrow ip     "IPv4"   "$([ "$CT_IP" = dhcp ] && echo DHCP || echo "$CT_IP via $CT_GW")"
+    rrow sshd   "SSH server" "$(yesno_word "$RD_SSH")"
+    rrow sshkey "SSH key" "${CT_SSH_KEY_FILE:-none}"
+    rrow rootpw "Root password" "$([ -n "$CT_ROOT_PASSWORD" ] && echo set || echo 'none (console only)')"
+    rrow tz     "Time zone" "$RD_TZ"
+    rsection "Rivendell"
+    rrow version "Version" "$RD_VERSION"
+    if [ "$RD_DB_MODE" = new ]; then
+        rrow db "Database" "new on this server$([ "$RD_DB_REMOTE" = yes ] && echo ', open to the network' || true)"
+        rrow db "DB login" "${RD_DB_USER} @ ${RD_DB_NAME}"
+    else
+        rrow db "Database" "existing on ${RD_DB_HOST:-?}$([ "$RD_DB_UPGRADE" = yes ] && echo ', upgrade schema' || true)"
+        rrow db "DB login" "${RD_DB_USER} @ ${RD_DB_NAME}"
+    fi
+    rrow db "DB password" "$([ "$RD_DB_PASS" = hackme ] && echo 'DEFAULT (insecure, testing only)' || echo set)"
+    rrow audio "Audio store" "$(audio_desc)"
+    [ "$AUDIO_MODE" != local ] && rrow audio "Audio owner" "rivendell ${RD_UID}:${RD_GID}"
+    rrow jack "JACK (dummy)" "$(yesno_word "$RD_JACK")"
+    rrow hold "Hold packages" "$(yesno_word "$RD_HOLD")"
+    rsection "Extras"
+    rrow cfgtool    "rivendell-config" "$(yesno_word "$RD_CONFIG_TOOL")"
+    rrow adminagent "Rivendell Admin"  "$([ "$RD_ADMIN_AGENT" = yes ] && echo 'on (asks for the install command)' || echo off)"
+    true
+}
+
+# layout_rows WIDTH -> items[] for whiptail: "  Label      value", headings flush left.
+layout_rows() {
+    local w="$1" i labw=0 maxv l v
+    for (( i = 0; i < ${#R_TAGS[@]}; i++ )); do
+        [[ "${R_TAGS[i]}" == \#* || "${R_TAGS[i]}" == install ]] && continue
+        [ "${#R_LABELS[i]}" -gt "$labw" ] && labw=${#R_LABELS[i]}
+    done
+    maxv=$(( w - 10 - 2 - labw - 3 ))   # whiptail chrome, indent, label, gap
+    items=()
+    local rowmax=30
+    for (( i = 0; i < ${#R_TAGS[@]}; i++ )); do
+        case "${R_TAGS[i]}" in
+            install|\#*) ;;
+            *)
+                v="${R_VALUES[i]}"; [ "${#v}" -gt "$maxv" ] && v="${v:0:maxv-1}…"
+                printf -v l '  %-*s   %s' "$labw" "${R_LABELS[i]}" "$v"
+                R_LINE[i]="$l"; [ "${#l}" -gt "$rowmax" ] && rowmax=${#l}
+                ;;
+        esac
+    done
+    # Headings are drawn as rules the width of the widest row ("── Name ─────").
+    local rule="─" hd
+    [ "${#rule}" = 1 ] || rule="-"   # not a UTF-8 locale: plain dashes
+    for (( i = 0; i < ${#R_TAGS[@]}; i++ )); do
+        case "${R_TAGS[i]}" in
+            install) items+=(install ">> Install with these settings") ;;
+            \#*)
+                hd="${rule}${rule} ${R_LABELS[i]} "
+                while [ "${#hd}" -lt "$rowmax" ]; do hd+="$rule"; done
+                items+=("${R_TAGS[i]}" "$hd")
+                ;;
+            *) items+=("${R_TAGS[i]}" "${R_LINE[i]}") ;;
+        esac
+    done
+}
 
 review_menu() {
-    local choice="install" problem h list items
+    local choice="install" problem h list items text n longest i w
     while true; do
-        items=(install ">> Install with these settings")
-        if [ "$PLATFORM" = proxmox ]; then
-            items+=(ctid "$(row 'Container ID' "$CT_ID")"
-                    storage "$(row 'Disk storage' "$CT_STORAGE")"
-                    tstorage "$(row 'Template store' "$CT_TEMPLATE_STORAGE")")
-        fi
-        items+=(hostname "$(row 'Hostname' "$CT_HOSTNAME")"
-                cores "$(row 'CPU cores' "$CT_CORES")"
-                ram "$(row 'Memory' "${CT_RAM} MiB")")
-        [ "$PLATFORM" = proxmox ] && items+=(swap "$(row 'Swap' "${CT_SWAP} MiB")")
-        [ "$PLATFORM" != lxc ] && items+=(disk "$(row 'Disk' "${CT_DISK} GiB")")
-        items+=(bridge "$(row 'Bridge' "$CT_BRIDGE")"
-                ip "$(row 'IPv4' "$CT_IP$([ "$CT_IP" != dhcp ] && echo " via $CT_GW" || true)")"
-                rootpw "$(row 'Root password' "$([ -n "$CT_ROOT_PASSWORD" ] && echo set || echo 'none (console only)')")"
-                sshkey "$(row 'SSH key' "${CT_SSH_KEY_FILE:-none}")"
-                tz "$(row 'Time zone' "$RD_TZ")")
-        [ "${#VERSIONS[@]}" -gt 1 ] && items+=(version "$(row 'Rivendell' "$RD_VERSION")")
-        items+=(db "$(row 'Database' "$(db_desc)")"
-                audio "$(row 'Audio store' "$(audio_desc)$([ "$AUDIO_MODE" != local ] && echo ", uid $RD_UID" || true)")"
-                jack "$(row 'JACK (dummy)' "$(onoff "$RD_JACK")")"
-                sshd "$(row 'SSH server' "$(onoff "$RD_SSH")")"
-                hold "$(row 'Hold packages' "$(onoff "$RD_HOLD")")"
-                cfgtool "$(row 'Admin TUI' "$(onoff "$RD_CONFIG_TOOL")")"
-                adminagent "$(row 'Rivendell Admin' "$([ "$RD_ADMIN_AGENT" = yes ] && echo 'on (paste install command at the end)' || echo off)")")
-
-        # Fit the menu to its contents: every row visible when the terminal is
-        # tall enough (scrolls otherwise), wide enough for the longest value.
-        local text="Select a setting to change it:"
-        local n=$(( ${#items[@]} / 2 )) longest=${#text} i w
+        review_rows
+        # Width: enough for the widest row, within the terminal.
+        layout_rows 999
+        text="Select a setting to change it, or Install to begin:"
+        longest=${#text}
         for (( i = 1; i < ${#items[@]}; i += 2 )); do [ "${#items[i]}" -gt "$longest" ] && longest=${#items[i]}; done
+        w=$(clamp_w $(( longest + 10 ))); [ "$w" -lt 64 ] && w=$(clamp_w 64)
+        layout_rows "$w"
+        n=$(( ${#items[@]} / 2 ))
         term_size
         list=$n; h=$(( list + 8 ))
         if [ "$h" -gt $(( ROWS - 2 )) ]; then h=$(( ROWS - 2 )); list=$(( h - 8 )); fi
         [ "$list" -lt 4 ] && { list=4; h=12; }
-        w=$(clamp_w $(( longest + 10 ))); [ "$w" -lt 64 ] && w=$(clamp_w 64)
-        fit_items "$w" "${items[@]}"
         choice=$(whiptail --backtitle "$BACKTITLE — Rivendell ${RD_VERSION} on ${PLATFORM_LABEL}" --title "Ready to install" --notags \
             --ok-button "Select" --cancel-button "Quit" --default-item "$choice" \
-            --menu "$text" "$h" "$w" "$list" "${FIT[@]}" 3>&1 1>&2 2>&3) || cancelled
+            --menu "$text" "$h" "$w" "$list" "${items[@]}" 3>&1 1>&2 2>&3) || cancelled
 
         case "$choice" in
+            \#*) ;;   # a section heading: nothing to edit
             install)
                 problem=$(answer_problem)
                 if [ -n "$problem" ]; then
